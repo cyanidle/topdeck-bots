@@ -1,15 +1,61 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from datetime import datetime, timezone
 
 from aiogram.types import Animation, Chat, Document, Message, PhotoSize, Video, VideoNote
 
+from topbot.catalog import CardCatalog
 from topbot.models import Card
 
+from collectbot import bot as trade_bot
 from collectbot.bot import classify_media, entry_line, fit_lines, media_info, media_meta, \
     parse_callback, render_collection, scan_keyboard
+from collectbot.config import Settings
+from collectbot.db import CollectDatabase
 from collectbot.models import CollectionEntry
+from collectbot.resolver import PrintResolver
+
+
+class FakeScryfall:
+    def __init__(self, cards: list[Card]):
+        self.cards = cards
+
+    async def search_multilingual(self, pattern: str, limit: int) -> list[Card]:
+        return self.cards[:limit]
+
+    async def autocomplete(self, query: str) -> list[str]:
+        return []
+
+    async def named_exact(self, query: str) -> Card | None:
+        return None
+
+    async def named_fuzzy(self, query: str) -> Card | None:
+        return None
+
+    async def localized_name(self, name: str) -> str | None:
+        return None
+
+
+class WantCandidatesTest(unittest.TestCase):
+    def setUp(self):
+        self.db = CollectDatabase(":memory:")
+        self.db.ensure_user(7, "buyer", "Buyer")
+        self.scryfall = FakeScryfall([Card(name_en="Lightning Bolt", name_ru="Молния")])
+        trade_bot.init_context(Settings(), self.db, PrintResolver(self.db, self.scryfall),
+                               [], None, CardCatalog(self.db, None))
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_cyrillic_query_resolves_through_scryfall(self):
+        names = asyncio.run(trade_bot._want_candidates("Молния"))
+        self.assertEqual(names, ["Lightning Bolt"])
+
+    def test_missing_card_yields_no_candidates(self):
+        self.scryfall.cards = []
+        self.assertEqual(asyncio.run(trade_bot._want_candidates("Молния")), [])
 
 
 def message_with(**kwargs) -> Message:
@@ -124,15 +170,23 @@ class ParseCallbackTest(unittest.TestCase):
     def test_count(self):
         self.assertEqual(parse_callback("cnt:12:-1"), ("cnt", 12, -1))
         self.assertEqual(parse_callback("cnt:3:1"), ("cnt", 3, 1))
+        self.assertEqual(parse_callback("scnt:12:-1"), ("scnt", 12, -1))
 
     def test_delete(self):
         self.assertEqual(parse_callback("del:12"), ("del", 12, 0))
+        self.assertEqual(parse_callback("sdel:12"), ("sdel", 12, 0))
+        self.assertEqual(parse_callback("wdel:3"), ("wdel", 3, 0))
+        self.assertEqual(parse_callback("sell:7"), ("sell", 7, 0))
+        self.assertEqual(parse_callback("ignore:10"), ("ignore", 10, 0))
+        self.assertEqual(parse_callback("relayask:10"), ("relayask", 10, 0))
+        self.assertEqual(parse_callback("relayto:20"), ("relayto", 20, 0))
 
     def test_garbage(self):
         self.assertIsNone(parse_callback("cnt:"))
         self.assertIsNone(parse_callback("cnt:x:1"))
         self.assertIsNone(parse_callback("del:y"))
         self.assertIsNone(parse_callback("other:1"))
+        self.assertIsNone(parse_callback("wdel:x"))
         self.assertIsNone(parse_callback(""))
 
 
@@ -140,9 +194,11 @@ class ScanKeyboardTest(unittest.TestCase):
     def test_single_entry_gets_buttons(self):
         board = scan_keyboard([entry(1, "TMT", "67", 1)])
         self.assertIsNotNone(board)
-        self.assertEqual(len(board.inline_keyboard), 1)
+        self.assertEqual(len(board.inline_keyboard), 2)
         self.assertEqual([button.text for button in board.inline_keyboard[0]],
                          ["➖", "➕", "🗑"])
+        self.assertEqual(board.inline_keyboard[1][0].text, "🏷 В продажу")
+        self.assertEqual(board.inline_keyboard[1][0].callback_data, "sell:1")
 
     def test_multiple_copies_of_one_card_still_get_buttons(self):
         board = scan_keyboard([entry(1, "TMT", "67", 3)])

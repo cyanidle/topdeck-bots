@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "collectbot"
 version = "0.1.0"
-description = "MTG collection scanner bot: photos and videos in, collection CRUD out"
+description = "MTG trade bot: collection scanner, sale list and auction-bot wishlist matches"
 requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9",

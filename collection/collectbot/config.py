@@ -18,7 +18,7 @@ class Settings:
     scryfall_proxy: str = "http://127.0.0.1:1081"
     scryfall_enabled: bool = True
     scryfall_base: str = "https://api.scryfall.com"
-    db_path: str = "./data/collection.sqlite3"
+    db_path: str = "../auctions/data/topbot.sqlite3"
     set_codes_path: str = str(DEFAULT_SET_CODES)
     phash_index_path: str = str(DEFAULT_PHASH_INDEX)
     user_agent: str = "collectbot/0.1 (+contact)"

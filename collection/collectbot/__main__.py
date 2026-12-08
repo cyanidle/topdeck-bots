@@ -8,10 +8,12 @@ from aiohttp import ClientSession
 
 from aiogram import Dispatcher
 
+from topbot.catalog import CardCatalog
 from topbot.clients.scryfall import ScryfallClient
 from topbot.logs import setup_logging
 
-from .bot import create_bot, init_context, router, setup_bot_commands
+from .bot import (create_bot, init_context, match_scan_loop, router,
+                  setup_bot_commands)
 from .config import Settings
 from .db import CollectDatabase
 from .resolver import PrintResolver
@@ -37,11 +39,13 @@ async def main() -> None:
                                proxy=settings.scryfall_proxy)
                 if settings.scryfall_enabled else None)
     resolver = PrintResolver(db, scryfall)
-    init_context(settings, db, resolver, set_codes)
-
+    catalog = CardCatalog(db, scryfall)
     bot = create_bot(settings)
+    init_context(settings, db, resolver, set_codes, bot, catalog)
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
+
+    tasks = [asyncio.create_task(match_scan_loop(), name="match-scan")]
 
     try:
         await setup_bot_commands(bot)
@@ -50,6 +54,11 @@ async def main() -> None:
         log.exception("polling crashed")
     finally:
         log.info("stopping collectbot")
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         await bot.session.close()
         with contextlib.suppress(Exception):
             await session.close()
