@@ -197,7 +197,7 @@ class ScanKeyboardTest(unittest.TestCase):
         self.assertEqual(len(board.inline_keyboard), 2)
         self.assertEqual([button.text for button in board.inline_keyboard[0]],
                          ["➖", "➕", "🗑"])
-        self.assertEqual(board.inline_keyboard[1][0].text, "🏷 В продажу")
+        self.assertEqual(board.inline_keyboard[1][0].text, "В продажу")
         self.assertEqual(board.inline_keyboard[1][0].callback_data, "sell:1")
 
     def test_multiple_copies_of_one_card_still_get_buttons(self):

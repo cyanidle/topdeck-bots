@@ -10,7 +10,7 @@ from .models import MatchGroup, MatchedCard, SaleCard
 DM_TEXT_LIMIT = 600
 MATCH_CARDS_LIMIT = 10
 SALE_NOTE = ("Добавить: /sell TMT:67 (или /sell TMT:67 3), а под одиночным сканом — "
-             "кнопка «🏷 В продажу».")
+             "кнопка «В продажу».")
 WANT_NOTE = "Добавить: /want Lightning Bolt (можно часть названия, в том числе по-русски)."
 
 
@@ -34,7 +34,7 @@ def seller_label(group: MatchGroup) -> str:
 
 
 def ignore_button_text(group: MatchGroup) -> str:
-    return f"🙈 Не интересно ({group.count})"
+    return f"Не интересно ({group.count})"
 
 
 def match_lines(group: MatchGroup, limit: int = MATCH_CARDS_LIMIT) -> list[str]:
@@ -47,7 +47,7 @@ def match_lines(group: MatchGroup, limit: int = MATCH_CARDS_LIMIT) -> list[str]:
 
 def match_text(group: MatchGroup) -> str:
     count = group.count
-    header = (f"⭐ {seller_label(group)} — {count} "
+    header = (f"{seller_label(group)} — {count} "
               f"{plural(count, 'карта', 'карты', 'карт')} из твоего вишлиста")
     return "\n".join([header, *match_lines(group)])
 
@@ -70,7 +70,7 @@ def dm_link(username: str, text: str) -> str:
 
 def relay_text(buyer_label: str, group: MatchGroup) -> str:
     count = group.count
-    header = (f"🛒 {buyer_label} ищет у тебя {count} "
+    header = (f"{buyer_label} ищет у тебя {count} "
               f"{plural(count, 'карту', 'карты', 'карт')} из вишлиста:")
     return "\n".join([header, *match_lines(group),
                       "Ответь на это сообщение — бот перешлёт ответ покупателю."])

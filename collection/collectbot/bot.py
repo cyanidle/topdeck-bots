@@ -55,12 +55,12 @@ MediaObject = PhotoSize | VideoNote | Video | Animation | Document
 
 HELP_TEXT = (
     "Бот торговли картами MTG: списки и матчи по вишлисту.\n\n"
-    "Вишлист общий с ботом аукционов: добавил хотелку здесь — она в «📋 Список» "
+    "Вишлист общий с ботом аукционов: добавил хотелку здесь — она в «Список» "
     "аукцион-бота, и наоборот.\n\n"
     "📦 Коллекция — всё, что у тебя есть. Пришли фото или видео стопки карт — "
     "сообщением, кружком или файлом — распознанные карты попадут в коллекцию.\n"
     "🏷 Продаю — что готов продать или обменять. Под одиночным сканом есть "
-    "кнопка «🏷 В продажу».\n"
+    "кнопка «В продажу».\n"
     "⭐ Хочу — вишлист: по нему приходят матчи, когда у кого-то из бота "
     "появляется твоя карта.\n\n"
     "/list — три списка, /matches — кто продаёт твои хотелки\n"
@@ -211,14 +211,14 @@ def scan_keyboard(entries: list[CollectionEntry]) -> InlineKeyboardMarkup | None
     entry = entries[0]
     return InlineKeyboardMarkup(inline_keyboard=[
         entry_row(entry),
-        [InlineKeyboardButton(text="🏷 В продажу", callback_data=f"sell:{entry.id}")],
+        [InlineKeyboardButton(text="В продажу", callback_data=f"sell:{entry.id}")],
     ])
 
 
 def nav_rows(active: str | None = None) -> list[list[InlineKeyboardButton]]:
     row = [InlineKeyboardButton(text=label, callback_data=f"view:{kind}")
            for kind, label in VIEW_KINDS.items() if kind != active]
-    return [row, [InlineKeyboardButton(text="🔎 Матчи", callback_data="matches:show")]]
+    return [row, [InlineKeyboardButton(text="Матчи", callback_data="matches:show")]]
 
 
 def sale_keyboard(entries: list[SaleCard]) -> InlineKeyboardMarkup:
@@ -249,10 +249,10 @@ def wish_keyboard(items: list[WatchlistItem]) -> InlineKeyboardMarkup:
 def match_keyboard(group: MatchGroup) -> InlineKeyboardMarkup:
     if group.username:
         action = InlineKeyboardButton(
-            text=f"✍️ Написать {seller_label(group)}",
+            text=f"Написать {seller_label(group)}",
             url=dm_link(group.username, dm_text(group)))
     else:
-        action = InlineKeyboardButton(text="✍️ Запросить через бота",
+        action = InlineKeyboardButton(text="Запросить через бота",
                                       callback_data=f"relayask:{group.seller_id}")
     return InlineKeyboardMarkup(inline_keyboard=[
         [action],
@@ -347,7 +347,7 @@ async def cmd_add(message: Message, command: CommandObject) -> None:
             return
     entry = ctx.db.change_count(user_id, identity[0], identity[1], count)
     card = await _resolve_quiet(*identity)
-    await message.answer(f"✅ Добавил: {escape(entry_line(entry, card))}", parse_mode="HTML")
+    await message.answer(f"Добавил: {escape(entry_line(entry, card))}", parse_mode="HTML")
 
 
 @router.message(Command("sub"))
@@ -391,7 +391,7 @@ async def cmd_del(message: Message, command: CommandObject) -> None:
         await message.answer("Формат: /del TMT:67 — удалить запись целиком.")
         return
     if ctx.db.remove_card(user_id, identity[0], identity[1]):
-        await message.answer(f"🗑 Удалил {identity[0]}:{identity[1]}.")
+        await message.answer(f"Удалил {identity[0]}:{identity[1]}.")
     else:
         await message.answer(f"{identity[0]}:{identity[1]} в коллекции нет.")
 
@@ -438,7 +438,7 @@ async def cmd_sell(message: Message, command: CommandObject) -> None:
                             name_norm=card.name_norm if card else "",
                             name_en=card.name_en if card else None,
                             name_ru=card.name_ru if card else None, count=count)
-    await message.answer(f"🏷 В продаю: {escape(sale_label(entry))}", parse_mode="HTML")
+    await message.answer(f"В продаю: {escape(sale_label(entry))}", parse_mode="HTML")
     await _push_match_updates(ctx.db.matching_buyers([entry.id]))
 
 
@@ -545,8 +545,8 @@ async def on_media(message: Message, bot: Bot) -> None:
             f"больше {ctx.settings.media_max_mb} МБ. Пришли файл поменьше или короткий кусок.")
         return
     placeholder = await message.answer(
-        "🔍 Сканирую видео — длинный ролик занимает пару минут…"
-        if suffix in VIDEO_SUFFIXES else "🔍 Сканирую…")
+        "Сканирую видео — длинный ролик занимает пару минут…"
+        if suffix in VIDEO_SUFFIXES else "Сканирую…")
     started = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="collectbot-") as tmp:
@@ -619,7 +619,7 @@ async def cb_delete(callback: CallbackQuery) -> None:
         return
     log.info("callback del", extra={"user": callback.from_user.id, "entry": parsed[1]})
     removed = ctx.db.remove_by_id(callback.from_user.id, parsed[1])
-    await callback.answer("🗑 Удалил." if removed else "Запись уже удалена.", show_alert=not removed)
+    await callback.answer("Удалил." if removed else "Запись уже удалена.", show_alert=not removed)
 
 
 @router.callback_query(F.data.startswith("view:"))
@@ -661,7 +661,7 @@ async def cb_sale_count(callback: CallbackQuery) -> None:
     updated = ctx.db.change_sale_count(user_id, entry.id, delta)
     log.info("callback sale count", extra={"user": user_id, "entry": entry.id, "delta": delta})
     if updated is None:
-        await callback.answer("🗑 Запись удалена (количество дошло до нуля).")
+        await callback.answer("Запись удалена (количество дошло до нуля).")
     else:
         await callback.answer(sale_label(updated))
     text, keyboard = await _render_view(user_id, "sale")
@@ -679,7 +679,7 @@ async def cb_sale_delete(callback: CallbackQuery) -> None:
     removed = ctx.db.remove_sale(user_id, entry_id)
     log.info("callback sale delete", extra={"user": user_id, "entry": entry_id,
                                             "found": removed is not None})
-    await callback.answer("🗑 Удалил." if removed else "Запись уже удалена.",
+    await callback.answer("Удалил." if removed else "Запись уже удалена.",
                           show_alert=removed is None)
     if removed is not None:
         text, keyboard = await _render_view(user_id, "sale")
@@ -699,7 +699,7 @@ async def cb_want_delete(callback: CallbackQuery) -> None:
         ctx.db.invalidate_lot_matches()
     log.info("callback want delete", extra={"user": user_id, "card_id": card_id,
                                             "found": removed})
-    await callback.answer("🗑 Убрал из вишлиста." if removed else "Карты уже нет в вишлисте.",
+    await callback.answer("Убрал из вишлиста." if removed else "Карты уже нет в вишлисте.",
                           show_alert=not removed)
     if removed:
         text, keyboard = await _render_view(user_id, "want")
@@ -725,7 +725,7 @@ async def cb_sell_entry(callback: CallbackQuery) -> None:
                            name_ru=card.name_ru if card else None, count=entry.count)
     log.info("callback sell entry", extra={"user": user_id, "entry": entry.id,
                                            "sale": sale.id, "count": sale.count})
-    await callback.answer(f"🏷 В продаю: {sale_label(sale)}")
+    await callback.answer(f"В продаю: {sale_label(sale)}")
     with contextlib.suppress(Exception):
         await callback.message.edit_reply_markup(
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[entry_row(entry)]))
@@ -775,7 +775,7 @@ async def cb_relay_ask(callback: CallbackQuery) -> None:
         return
     ctx.db.record_contact(user_id, seller_id)
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✍️ Ответить", callback_data=f"relayto:{user_id}")]])
+        InlineKeyboardButton(text="Ответить", callback_data=f"relayto:{user_id}")]])
     try:
         await ctx.bot.send_message(seller_id,
                                    escape(relay_text(display_name(callback.from_user, "покупатель"), group)),
@@ -856,14 +856,14 @@ async def _apply_scan(placeholder: Message, user_id: int, report: dict) -> None:
         lines = [f"• {escape(entry_line(entry, names.get((entry.set_code, entry.number))))}"
                  for entry in entries]
         shown, hidden = fit_lines(lines, LIST_TEXT_LIMIT)
-        body = "✅ Добавил:\n" + "\n".join(shown)
+        body = "Добавил:\n" + "\n".join(shown)
         if hidden:
             body += f"\n… и ещё {hidden} {plural(hidden, 'запись', 'записи', 'записей')} — весь список: /list"
         parts.append(body)
     if not prints and unknown:
         parts.append(f"Карт не распознал ({unknown}): сними ближе к нижнему левому углу и без бликов.")
     elif unknown:
-        parts.append(f"🤷 Ещё {unknown} не распознал — блики и наклон честно уходят в unknown, "
+        parts.append(f"Ещё {unknown} не распознал — блики и наклон честно уходят в unknown, "
                      "а не в чужую карту.")
     if not parts:
         parts.append("Карт не нашёл — пришли снимок, где видна карточка целиком.")
@@ -1011,7 +1011,7 @@ async def _add_wish_message(message: Message, user_id: int, name: str,
     if not added:
         text = f"«{escape(card.name_en)}» уже в вишлисте."
     else:
-        text = (f"⭐ В вишлист: {escape(card.name_ru or card.name_en)}\n"
+        text = (f"В вишлист: {escape(card.name_ru or card.name_en)}\n"
                 "Матчи — /matches.")
     if edit:
         with contextlib.suppress(Exception):
@@ -1083,18 +1083,18 @@ async def _send_matches(send, user_id: int) -> None:
         await send("Матчей пока нет: никто в боте не продаёт карты из твоего вишлиста.\n"
                    "Добавь хотелки — /want Lightning Bolt.", parse_mode="HTML")
     else:
-        await send(f"🔎 Матчи: {len(visible)} "
+        await send(f"Матчи: {len(visible)} "
                    f"{plural(len(visible), 'трейдер', 'трейдера', 'трейдеров')}", parse_mode="HTML")
         for group in visible[:MATCH_MESSAGES_LIMIT]:
             await send(escape(match_text(group)), parse_mode="HTML",
                        reply_markup=match_keyboard(group))
         if len(visible) > MATCH_MESSAGES_LIMIT:
             await send(f"…и ещё {len(visible) - MATCH_MESSAGES_LIMIT} — "
-                       "неинтересные скрывай кнопкой «🙈».", parse_mode="HTML")
+                       "неинтересные скрывай кнопкой «Не интересно».", parse_mode="HTML")
     if hidden:
-        await send(f"🙈 Скрыто матчей: {len(hidden)}", parse_mode="HTML",
+        await send(f"Скрыто матчей: {len(hidden)}", parse_mode="HTML",
                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                       InlineKeyboardButton(text="♻️ Вернуть скрытые", callback_data="unignore")]]))
+                       InlineKeyboardButton(text="Вернуть скрытые", callback_data="unignore")]]))
 
 
 async def _push_match_updates(buyer_ids: list[int]) -> None:
@@ -1138,10 +1138,10 @@ async def _relay_message(message: Message, user_id: int, target: int) -> None:
         await message.answer(f"Слишком длинное сообщение — до {RELAY_TEXT_LIMIT} символов.")
         return
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✍️ Ответить", callback_data=f"relayto:{user_id}")]])
+        InlineKeyboardButton(text="Ответить", callback_data=f"relayto:{user_id}")]])
     try:
         await ctx.bot.send_message(target,
-                                   f"💬 {display_name(message.from_user, 'собеседник')}:\n\n{text}",
+                                   f"Сообщение от {display_name(message.from_user, 'собеседник')}:\n\n{text}",
                                    reply_markup=keyboard)
     except Exception:
         log.exception("relay forward failed", extra={"user": user_id, "target": target})

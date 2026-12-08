@@ -144,7 +144,7 @@ class RenderTest(unittest.TestCase):
         text = match_text(group)
         self.assertIn("@trader — 1 карта из твоего вишлиста", text)
         self.assertIn("Lightning Bolt (2ED:161) ×2", text)
-        self.assertEqual(ignore_button_text(group), "🙈 Не интересно (1)")
+        self.assertEqual(ignore_button_text(group), "Не интересно (1)")
         self.assertIn("Lightning Bolt", dm_text(group))
 
     def test_dm_link_encodes_text(self):
