@@ -22,7 +22,7 @@
 
 ## Этап 1. Бот и watchlist (без поллера) — ✔ сделано
 
-* aiogram 3.x, `.env`-конфиг, `Bot(AiohttpSession(proxy=…))`, команды `/start /menu /add /list /remove /price /status /settings /mute /help /admin`.
+* aiogram 3.x, `.env`-конфиг, `Bot(AiohttpSession(proxy=…))`, команды `/start /menu /add /list /remove /price /status /settings /mute /help /admin /broadcast`.
 * Нормализация имён: Scryfall `named?fuzzy` + локальный каталог `card_names` (35 557 имён), дизамбигуация инлайн-кнопками.
 * БД (SQLite WAL) по `spec-data-model.md`, миграции идемпотентные.
 * **Проверка:** в Telegram добавляются карты, `/list` показывает их, `/price` отдаёт минимальные предложения.

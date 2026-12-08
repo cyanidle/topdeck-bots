@@ -1151,5 +1151,98 @@ class StatusCommandTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("status", [command.command for command in self.bot.COMMANDS])
 
 
+@unittest.skipUnless(HAS_AIOGRAM, "aiogram is not installed")
+class BroadcastCommandTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        from functools import partial
+
+        from topbot import bot as bot_module
+        from topbot import broadcast as broadcast_module
+
+        self.bot = bot_module
+        self.db = Database(":memory:")
+        self.db.ensure_user(42, "tester")
+        self.db.ensure_user(1, "Boss")
+        self.db.ensure_user(7, "watcher")
+        bot_module.ctx.db = self.db
+        bot_module.ctx.admin_ids = (1,)
+        bot_module.ctx.admin_usernames = ()
+        self.real_broadcast = bot_module.broadcast
+        bot_module.broadcast = partial(broadcast_module.broadcast, pace_s=0)
+
+    def tearDown(self) -> None:
+        self.bot.broadcast = self.real_broadcast
+        self.bot.ctx.db = None
+        self.bot.ctx.admin_ids = ()
+        self.db.close()
+
+    def _message(self, user_id: int, text: str, sent: list[str], delivered: list[tuple[int, str]]):
+        class FakeBot:
+            async def send_message(self, chat_id, message_text, **kwargs):
+                delivered.append((chat_id, message_text))
+
+        class FakeMessage:
+            from_user = type("U", (), {"id": user_id, "username": "tester", "first_name": "Tester"})()
+            bot = FakeBot()
+
+            async def answer(self, answer_text, **kwargs):
+                sent.append(answer_text)
+
+        message = FakeMessage()
+        message.text = text
+        return message
+
+    async def test_broadcast_is_admin_only(self):
+        sent: list[str] = []
+        delivered: list[tuple[int, str]] = []
+        await self.bot.cmd_broadcast(self._message(42, "/broadcast привет", sent, delivered))
+        self.assertEqual(sent, ["Команда только для администратора"])
+        self.assertEqual(delivered, [])
+
+    async def test_broadcast_without_text_explains_the_format(self):
+        sent: list[str] = []
+        delivered: list[tuple[int, str]] = []
+        await self.bot.cmd_broadcast(self._message(1, "/broadcast", sent, delivered))
+        self.assertIn("/broadcast <текст>", sent[0])
+        self.assertEqual(delivered, [])
+
+    async def test_broadcast_reaches_every_user_with_the_admin_header(self):
+        sent: list[str] = []
+        delivered: list[tuple[int, str]] = []
+        await self.bot.cmd_broadcast(
+            self._message(1, "/broadcast топдек лежит, починим скоро", sent, delivered))
+        self.assertEqual([chat_id for chat_id, _ in delivered], [1, 7, 42])
+        self.assertEqual(delivered[0][1], "📢 Сообщение от администратора\n\nтопдек лежит, починим скоро")
+        self.assertIn("доставлено 3 из 3", sent[-1])
+
+    async def test_too_long_text_is_rejected_before_sending(self):
+        sent: list[str] = []
+        delivered: list[tuple[int, str]] = []
+        await self.bot.cmd_broadcast(self._message(1, "/broadcast " + "а" * 4096, sent, delivered))
+        self.assertIn("Слишком длинно", sent[0])
+        self.assertEqual(delivered, [])
+
+    async def test_broadcast_reports_blocked_recipients(self):
+        from aiogram.exceptions import TelegramForbiddenError
+
+        sent: list[str] = []
+        delivered: list[tuple[int, str]] = []
+
+        class BlockingBot:
+            async def send_message(self, chat_id, message_text, **kwargs):
+                if chat_id == 42:
+                    raise TelegramForbiddenError(method=None, message="bot was blocked by the user")
+                delivered.append((chat_id, message_text))
+
+        message = self._message(1, "/broadcast текст", sent, delivered)
+        message.bot = BlockingBot()
+        await self.bot.cmd_broadcast(message)
+        self.assertEqual([chat_id for chat_id, _ in delivered], [1, 7])
+        self.assertIn("Заблокировали бота: 1", sent[-1])
+
+    async def test_broadcast_is_not_published_in_commands(self):
+        self.assertNotIn("broadcast", [command.command for command in self.bot.COMMANDS])
+
+
 if __name__ == "__main__":
     unittest.main()

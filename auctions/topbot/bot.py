@@ -18,6 +18,7 @@ from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, Inli
                            KeyboardButton, Message, ReplyKeyboardMarkup)
 from aiohttp import ClientError
 
+from .broadcast import broadcast, broadcast_text
 from .catalog import CardCatalog
 from .clients.topdeck import TopdeckClient, lot_url
 from .clients.scryfall import ScryfallClient
@@ -40,6 +41,7 @@ QTY = re.compile(r"^\s*\d+\s*[xхXХ]?\s+")
 SUGGEST_LIMIT = 5
 PRICE_ROWS = 10
 TELEGRAM_TIMEOUT_S = 30.0
+TELEGRAM_TEXT_LIMIT = 4096
 CYRILLIC = re.compile(r"[а-яё]", re.I)
 
 
@@ -702,7 +704,42 @@ async def cmd_admin(message: Message) -> None:
         f"Активных лотов: {counts.lots_active}\n"
         f"Отправлено уведомлений: {counts.notifications_sent}\n"
         f"Каталог имён: {counts.card_names}\n{poll_info}"
+        "\n\nРассылка всем пользователям: /broadcast <текст>"
     )
+
+
+def _bot_sender(bot: Bot):
+    async def send(user_id: int, text: str) -> None:
+        await bot.send_message(user_id, text)
+
+    return send
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(message: Message) -> None:
+    if not await _require_admin(message):
+        return
+    text = (message.text or "").partition(" ")[2].strip()
+    if not text:
+        await message.answer("Что разослать? /broadcast <текст> — сообщение уйдёт всем пользователям бота.")
+        return
+    if len(broadcast_text(text)) > TELEGRAM_TEXT_LIMIT:
+        await message.answer(f"Слишком длинно: с заголовком выходит больше {TELEGRAM_TEXT_LIMIT} символов, "
+                             f"Telegram такое не отправит. Сократите текст.")
+        return
+    db = _database()
+    total = len(db.user_ids())
+    if total == 0:
+        await message.answer("В базе нет пользователей — рассылать некому.")
+        return
+    await message.answer(f"Рассылаю {total} {plural(total, 'пользователю', 'пользователям', 'пользователям')}…")
+    report = await broadcast(db, TelegramSender(message.bot), text)
+    lines = [f"Рассылка завершена: доставлено {report.sent} из {report.total}"]
+    if report.blocked:
+        lines.append(f"Заблокировали бота: {report.blocked}")
+    if report.failed:
+        lines.append(f"Не доставлено: {report.failed}")
+    await message.answer("\n".join(lines))
 
 
 def _settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:

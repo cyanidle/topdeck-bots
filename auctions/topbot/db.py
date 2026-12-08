@@ -183,6 +183,10 @@ class Database:
     def update_mute(self, user_id: int, muted_until: int | None) -> None:
         self.conn.execute("UPDATE users SET muted_until=? WHERE id=?", (muted_until, user_id))
 
+    def user_ids(self) -> list[int]:
+        rows = self.conn.execute("SELECT id FROM users ORDER BY id").fetchall()
+        return [int(row["id"]) for row in rows]
+
     def user_id_by_username(self, username: str) -> int | None:
         row = self.conn.execute("SELECT id FROM users WHERE lower(username)=?", (username.lstrip("@").lower(),)
                                 ).fetchone()
