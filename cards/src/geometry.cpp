@@ -105,6 +105,33 @@ Quad translateQuad(const Quad &q, cv::Point2f d) {
   return r;
 }
 
+Quad expandQuadSides(const Quad &q, double dx, double dyTop, double dyBottom) {
+  const double offsets[4] = {dyTop, dx, dyBottom, dx};
+  cv::Point2f lineA[4], lineB[4];
+  for (int i = 0; i < 4; ++i) {
+    const cv::Point2f a = q[i];
+    const cv::Point2f b = q[(i + 1) % 4];
+    const double len = cv::norm(b - a);
+    if (len < 1.0) return q;
+    const cv::Point2f d(static_cast<float>((b.x - a.x) / len), static_cast<float>((b.y - a.y) / len));
+    const cv::Point2f n(d.y, -d.x);
+    lineA[i] = a + n * static_cast<float>(offsets[i]);
+    lineB[i] = b + n * static_cast<float>(offsets[i]);
+  }
+  Quad out;
+  for (int i = 0; i < 4; ++i) {
+    const int prev = (i + 3) % 4;
+    const double x1 = lineA[prev].x, y1 = lineA[prev].y, x2 = lineB[prev].x, y2 = lineB[prev].y;
+    const double x3 = lineA[i].x, y3 = lineA[i].y, x4 = lineB[i].x, y4 = lineB[i].y;
+    const double denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+    if (std::abs(denom) < 1e-6) return q;
+    const double t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
+    out[i] = cv::Point2f(static_cast<float>(x1 + t * (x2 - x1)),
+                         static_cast<float>(y1 + t * (y2 - y1)));
+  }
+  return out;
+}
+
 cv::Rect quadBoundingRect(const Quad &q, cv::Size clampTo) {
   float x0 = q[0].x, y0 = q[0].y, x1 = q[0].x, y1 = q[0].y;
   for (int i = 1; i < 4; ++i) {

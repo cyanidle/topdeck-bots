@@ -14,6 +14,7 @@ root="$(dirname "$here")"
 bin="${CARDSCAN_BIN:-$root/build/cardscan}"
 image="${CARDSCAN_SAMPLE_IMAGE:-$HOME/Documents/cards.jpg}"
 video="${CARDSCAN_SAMPLE_VIDEO:-$HOME/Documents/cards.mp4}"
+layout="${CARDSCAN_LAYOUT_IMAGE:-$HOME/Pictures/cards.jpg}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -38,6 +39,21 @@ print("image ok:", cards[0]["identity"], cards[0]["confidence"])
 PY
 else
   echo "skip image: $image not found"
+fi
+
+if [[ -f "$layout" ]]; then
+  "$bin" "$layout" --json "$tmp/layout.json" >/dev/null
+  python3 - "$tmp/layout.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["type"] == "image", report
+assert report["count"] >= 8, report["count"]
+identities = [c["identity"] for c in report["cards"] if c["identity"]]
+assert len(identities) == len(set(identities)), identities
+print("layout ok:", report["count"], "cards,", report["identified"], "identified")
+PY
+else
+  echo "skip layout: $layout not found"
 fi
 
 if [[ -x "$here/run_frame_check.sh" ]]; then

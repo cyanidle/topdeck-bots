@@ -100,6 +100,7 @@ double qualityOf(const cv::Mat &crop, const Detection &d, cv::Size frameSize) {
 struct VerifiedCandidate {
   Detection detection;
   cv::Mat crop;
+  cv::Mat aligned;
   double contentBottom = 1.0;
   double quality = 0.0;
   CardEvidence evidence;
@@ -112,33 +113,6 @@ struct VerifiedCandidate {
 
 double structuralOf(const CardEvidence &evidence) {
   return std::max(evidence.borderContrast, evidence.topBarContrast);
-}
-
-Quad expandQuadSides(const Quad &q, double dx, double dyTop, double dyBottom) {
-  const double offsets[4] = {dyTop, dx, dyBottom, dx};
-  cv::Point2f lineA[4], lineB[4];
-  for (int i = 0; i < 4; ++i) {
-    const cv::Point2f a = q[i];
-    const cv::Point2f b = q[(i + 1) % 4];
-    const double len = cv::norm(b - a);
-    if (len < 1.0) return q;
-    const cv::Point2f d(static_cast<float>((b.x - a.x) / len), static_cast<float>((b.y - a.y) / len));
-    const cv::Point2f n(d.y, -d.x);
-    lineA[i] = a + n * static_cast<float>(offsets[i]);
-    lineB[i] = b + n * static_cast<float>(offsets[i]);
-  }
-  Quad out;
-  for (int i = 0; i < 4; ++i) {
-    const int prev = (i + 3) % 4;
-    const double x1 = lineA[prev].x, y1 = lineA[prev].y, x2 = lineB[prev].x, y2 = lineB[prev].y;
-    const double x3 = lineA[i].x, y3 = lineA[i].y, x4 = lineB[i].x, y4 = lineB[i].y;
-    const double denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-    if (std::abs(denom) < 1e-6) return q;
-    const double t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
-    out[i] = cv::Point2f(static_cast<float>(x1 + t * (x2 - x1)),
-                         static_cast<float>(y1 + t * (y2 - y1)));
-  }
-  return out;
 }
 
 std::vector<VerifiedCandidate> verifyCandidates(const cv::Mat &frame,
@@ -189,14 +163,14 @@ std::vector<VerifiedCandidate> verifyCandidates(const cv::Mat &frame,
     // The hash must line up with the reference card image, so it is taken from the detected
     // quad itself: v.crop carries extra table below the card for the collector line and
     // shifts the artwork inside the frame.
-    const cv::Mat aligned = warpQuad(frame, d.quad, opt.ocr.cardWidth, opt.ocr.cardHeight);
-    v.hash = hashCrop(aligned);
-    v.artHash = artHash(aligned);
+    v.aligned = warpQuad(frame, d.quad, opt.ocr.cardWidth, opt.ocr.cardHeight);
+    v.hash = hashCrop(v.aligned);
+    v.artHash = artHash(v.aligned);
     if (const char *dumpDir = std::getenv("CARDSCAN_DEBUG_ALIGNED")) {
       char name[512];
       std::snprintf(name, sizeof(name), "%s/aligned_f%06d_a%02d.jpg", dumpDir, frameIndex,
                     static_cast<int>(candidates.size()));
-      cv::imwrite(name, aligned);
+      cv::imwrite(name, v.aligned);
     }
     v.textRuns = countTextRuns(v.crop, regions.collectorBlock);
     const double structural = structuralOf(v.evidence);
@@ -1175,8 +1149,8 @@ ImageResult Analyzer::analyzeImage(const std::string &path) {
   cv::Mat edges;
   std::vector<Quad> rawQuads;
   const auto detections = [&]() {
-    if (opt_.debugDir.empty()) return detector.detect(image);
-    return detector.detect(image, &edges, &rawQuads);
+    if (opt_.debugDir.empty()) return detector.detectLayout(image);
+    return detector.detectLayout(image, &edges, &rawQuads);
   }();
 
   if (!opt_.debugDir.empty()) {
@@ -1278,7 +1252,7 @@ ImageResult Analyzer::analyzeImage(const std::string &path) {
     Evidence hashEvidence;
     if (!index_.empty()) {
       const std::string verified =
-          verifiedIndexIdentity(index_, crop, v.hash, v.artHash, s.read.setCode, opt_);
+          verifiedIndexIdentity(index_, v.aligned, v.hash, v.artHash, s.read.setCode, opt_);
       if (!verified.empty()) {
         hashEvidence.valid = true;
         hashEvidence.setCode = verified.substr(0, verified.find(':'));

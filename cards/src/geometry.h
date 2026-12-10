@@ -20,6 +20,9 @@ double quadContainment(const Quad &inner, const Quad &outer);
 double minCornerAngleDeg(const Quad &q);
 Quad scaleQuad(const Quad &q, double s);
 Quad translateQuad(const Quad &q, cv::Point2f d);
+// Shifts the four sides of a quad outwards by their own amounts (the offsets follow the edge
+// order: top, right, bottom, left) and re-intersects them, so the quad keeps a card's shape.
+Quad expandQuadSides(const Quad &q, double dx, double dyTop, double dyBottom);
 cv::Rect quadBoundingRect(const Quad &q, cv::Size clampTo);
 bool allCornersInside(const Quad &q, cv::Size size, float margin);
 cv::Mat warpQuad(const cv::Mat &src, const Quad &quad, int outWidth, int outHeight,
