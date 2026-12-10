@@ -10,8 +10,8 @@ from topbot.catalog import CardCatalog
 from topbot.models import Card
 
 from collectbot import bot as trade_bot
-from collectbot.bot import classify_media, entry_line, fit_lines, media_info, media_meta, \
-    parse_callback, render_collection, scan_keyboard
+from collectbot.bot import (_item_row, _markup, _page_bounds, classify_media, entry_line,
+                            media_info, media_meta, parse_callback)
 from collectbot.config import Settings
 from collectbot.db import CollectDatabase
 from collectbot.models import CollectionEntry
@@ -146,24 +146,19 @@ class EntryLineTest(unittest.TestCase):
         self.assertEqual(entry_line(entry(1, "TMT", "67", 1), None), "TMT:67 ×1")
 
 
-class RenderCollectionTest(unittest.TestCase):
-    def test_groups_by_set(self):
-        entries = [entry(1, "WAR", "149", 1), entry(2, "DDS", "51", 2), entry(3, "WAR", "150", 1)]
-        names = {(entry_.set_code, entry_.number): None for entry_ in entries}
-        text = render_collection(entries, lambda e: names.get((e.set_code, e.number)))
-        self.assertIn("Коллекция: 4 карты, 3 записи", text)
-        self.assertIn("DDS", text)
-        self.assertIn("DDS:51 ×2", text)
-        self.assertLess(text.index("DDS"), text.index("WAR"))
+class PageHeaderTest(unittest.TestCase):
+    def test_collection_header(self):
+        from collectbot.bot import _page_header
+        self.assertEqual(_page_header("collection", 4, 3, 0, 1),
+                         "📦 Коллекция: 4 карты, 3 записи")
 
-    def test_empty(self):
-        self.assertEqual(render_collection([], lambda e: None), "Коллекция: 0 карт, 0 записей")
+    def test_wishlist_header_counts_cards(self):
+        from collectbot.bot import _page_header
+        self.assertEqual(_page_header("want", 1, 1, 0, 1), "⭐ Хочу: 1 карта")
 
-    def test_plural_forms(self):
-        text = render_collection([entry(1, "TMT", "67", 1)], lambda e: None)
-        self.assertIn("1 карта, 1 запись", text)
-        text = render_collection([entry(1, "TMT", "67", 2), entry(2, "WAR", "149", 1)], lambda e: None)
-        self.assertIn("3 карты, 2 записи", text)
+    def test_paged_header(self):
+        from collectbot.bot import _page_header
+        self.assertIn("Страница 2 из 3", _page_header("sale", 10, 5, 1, 3))
 
 
 class ParseCallbackTest(unittest.TestCase):
@@ -176,7 +171,6 @@ class ParseCallbackTest(unittest.TestCase):
         self.assertEqual(parse_callback("del:12"), ("del", 12, 0))
         self.assertEqual(parse_callback("sdel:12"), ("sdel", 12, 0))
         self.assertEqual(parse_callback("wdel:3"), ("wdel", 3, 0))
-        self.assertEqual(parse_callback("sell:7"), ("sell", 7, 0))
         self.assertEqual(parse_callback("ignore:10"), ("ignore", 10, 0))
         self.assertEqual(parse_callback("relayask:10"), ("relayask", 10, 0))
         self.assertEqual(parse_callback("relayto:20"), ("relayto", 20, 0))
@@ -190,37 +184,37 @@ class ParseCallbackTest(unittest.TestCase):
         self.assertIsNone(parse_callback(""))
 
 
-class ScanKeyboardTest(unittest.TestCase):
-    def test_single_entry_gets_buttons(self):
-        board = scan_keyboard([entry(1, "TMT", "67", 1)])
-        self.assertIsNotNone(board)
-        self.assertEqual(len(board.inline_keyboard), 2)
-        self.assertEqual([button.text for button in board.inline_keyboard[0]],
-                         ["➖", "➕", "🗑"])
-        self.assertEqual(board.inline_keyboard[1][0].text, "В продажу")
-        self.assertEqual(board.inline_keyboard[1][0].callback_data, "sell:1")
+class ItemRowTest(unittest.TestCase):
+    def test_collection_row_has_count_delete_and_move(self):
+        row = _item_row("collection", 5, 3)
+        self.assertEqual([button.text for button in row], ["➖ 3", "➕ 3", "🗑 3", "⇄"])
+        self.assertEqual([button.callback_data for button in row],
+                         ["cnt:5:-1", "cnt:5:1", "del:5", "mv:collection:5"])
 
-    def test_multiple_copies_of_one_card_still_get_buttons(self):
-        board = scan_keyboard([entry(1, "TMT", "67", 3)])
-        self.assertIsNotNone(board)
+    def test_sale_row_uses_sale_callbacks(self):
+        row = _item_row("sale", 9, 1)
+        self.assertEqual([button.callback_data for button in row],
+                         ["scnt:9:-1", "scnt:9:1", "sdel:9", "mv:sale:9"])
 
-    def test_stack_scan_has_no_buttons(self):
-        self.assertIsNone(scan_keyboard([]))
-        self.assertIsNone(scan_keyboard([entry(1, "TMT", "67", 1), entry(2, "WAR", "149", 1)]))
+    def test_wishlist_row_has_no_count(self):
+        row = _item_row("want", 4, 2)
+        self.assertEqual([button.callback_data for button in row], ["wdel:4", "mv:want:4"])
 
 
-class FitLinesTest(unittest.TestCase):
-    def test_all_fit(self):
-        shown, hidden = fit_lines(["a", "b"], 100)
-        self.assertEqual((shown, hidden), (["a", "b"], 0))
+class PageBoundsTest(unittest.TestCase):
+    def test_single_page(self):
+        self.assertEqual(_page_bounds(3, 0), (0, 1, 0))
 
-    def test_truncates_at_line_boundary(self):
-        lines = [f"line-{index}" for index in range(100)]
-        shown, hidden = fit_lines(lines, 50)
-        self.assertEqual(hidden, 100 - len(shown))
-        self.assertLessEqual(sum(len(line) + 1 for line in shown), 50)
-        self.assertEqual(shown, lines[:len(shown)])
+    def test_clamps_to_last_page(self):
+        page, pages, start = _page_bounds(20, 99)
+        self.assertEqual((page, pages, start), (2, 3, 16))
 
-    def test_single_long_line_is_kept(self):
-        shown, hidden = fit_lines(["x" * 100], 10)
-        self.assertEqual((shown, hidden), (["x" * 100], 0))
+    def test_empty_list(self):
+        self.assertEqual(_page_bounds(0, 5), (0, 1, 0))
+
+
+class MarkupTest(unittest.TestCase):
+    def test_buttons_become_keyboard(self):
+        from collectbot.imports import Button
+        keyboard = _markup([[Button("Уточнить 1", "imp:fix:02:1")]])
+        self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "imp:fix:02:1")

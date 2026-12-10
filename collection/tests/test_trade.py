@@ -3,11 +3,10 @@ from __future__ import annotations
 import unittest
 
 from topbot.matching import normalize
-from topbot.models import Card, WatchlistItem
+from topbot.models import Card
 
 from collectbot.db import CollectDatabase
-from collectbot.matches import (dm_link, dm_text, ignore_button_text, match_text,
-                                render_sale_list, render_wishlist, sale_label)
+from collectbot.matches import (dm_link, dm_text, ignore_button_text, match_text, sale_label)
 from collectbot.models import MatchGroup, MatchedCard, SaleCard
 
 
@@ -121,20 +120,6 @@ class RenderTest(unittest.TestCase):
     def test_sale_label(self):
         self.assertEqual(sale_label(sale(1, "TMT", "67", "Ninja Teen", 2)),
                          "Ninja Teen (TMT:67) ×2")
-
-    def test_render_sale_list(self):
-        text = render_sale_list([sale(1, "WAR", "149", "Bolas", 2),
-                                 sale(2, "DDS", "51", "Ninja Teen")])
-        self.assertIn("🏷 Продаю: 3 карты, 2 записи", text)
-        self.assertIn("DDS", text)
-        self.assertIn("Ninja Teen (DDS:51) ×1", text)
-        self.assertLess(text.index("DDS"), text.index("WAR"))
-
-    def test_render_wishlist(self):
-        items = [WatchlistItem(id=1, card_id=3, name_en="Lightning Bolt",
-                               name_ru="Молния", image_url=None)]
-        self.assertIn("⭐ Хочу: 1 карта", render_wishlist(items))
-        self.assertIn("Молния", render_wishlist(items))
 
     def test_match_text(self):
         cards = (MatchedCard(sale_id=1, set_code="2ED", number="161",

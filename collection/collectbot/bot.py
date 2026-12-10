@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import logging
 import re
 import tempfile
 import time
-from collections import defaultdict
 from dataclasses import replace
 from html import escape
 from pathlib import Path
@@ -25,14 +25,16 @@ from aiogram.types import (Animation, BotCommand, CallbackQuery, Document, Error
 from topbot.catalog import CardCatalog
 from topbot.matching import normalize
 from topbot.messages import plural
-from topbot.models import Card, WatchlistItem
+from topbot.models import Card
 
 from .config import Settings
 from .db import CollectDatabase, normalize_identity, normalize_number
+from .imports import (PAGE_SIZE as LIST_PAGE_SIZE, TARGETS as IMPORT_TARGETS, Button,
+                      ImportItem, ImportSession, import_buttons, import_text, parse_card_list,
+                      result_text)
 from .matches import (SALE_NOTE, WANT_NOTE, card_title, dm_link, dm_text,
-                      ignore_button_text, match_text, relay_text, render_sale_list,
-                      render_wishlist, sale_label, seller_label)
-from .models import CollectionEntry, MatchGroup, SaleCard
+                      ignore_button_text, match_text, relay_text, sale_label, seller_label)
+from .models import CollectionEntry, MatchGroup
 from .resolver import PrintResolver
 from .scanner import IMAGE_SUFFIXES, VIDEO_SUFFIXES, report_cards, scan_media
 
@@ -42,12 +44,11 @@ router = Router()
 TELEGRAM_TIMEOUT_S = 30.0
 NAME_QUERY_MIN = 3
 LIST_TEXT_LIMIT = 3500
-LIST_BUTTONS_LIMIT = 30
 SUGGEST_LIMIT = 5
 MATCH_MESSAGES_LIMIT = 10
 MATCH_SCAN_INTERVAL_S = 300
 VIEW_KINDS = {"collection": "📦 Коллекция", "sale": "🏷 Продаю", "want": "⭐ Хочу"}
-ONE_ID_CALLBACKS = ("del", "sdel", "wdel", "sell", "ignore", "relayask", "relayto")
+ONE_ID_CALLBACKS = ("del", "sdel", "wdel", "ignore", "relayask", "relayto")
 TWO_PART_CALLBACKS = ("cnt", "scnt")
 CYRILLIC = re.compile(r"[а-яё]", re.I)
 RELAY_TEXT_LIMIT = 3500
@@ -55,15 +56,14 @@ MediaObject = PhotoSize | VideoNote | Video | Animation | Document
 
 HELP_TEXT = (
     "Бот торговли картами MTG: списки и матчи по вишлисту.\n\n"
-    "Вишлист общий с ботом аукционов: добавил хотелку здесь — она в «Список» "
-    "аукцион-бота, и наоборот.\n\n"
-    "📦 Коллекция — всё, что у тебя есть. Пришли фото или видео стопки карт — "
-    "сообщением, кружком или файлом — распознанные карты попадут в коллекцию.\n"
-    "🏷 Продаю — что готов продать или обменять. Под одиночным сканом есть "
-    "кнопка «В продажу».\n"
-    "⭐ Хочу — вишлист: по нему приходят матчи, когда у кого-то из бота "
-    "появляется твоя карта.\n\n"
-    "/list — три списка, /matches — кто продаёт твои хотелки\n"
+    "Пришли карты — фото, видео (или кружок), файл или просто список названий "
+    "строками — я покажу, что разобрал, дам уточнить спорное и спрошу, в какой "
+    "из трёх списков это положить.\n\n"
+    "📦 Коллекция — всё, что у тебя есть.\n"
+    "🏷 Продаю — что готов продать или обменять.\n"
+    "⭐ Хочу — вишлист, он же список аукцион-бота: по нему приходят матчи.\n\n"
+    "/list — три списка с кнопками: ➖/➕ количество, 🗑 удалить, ⇄ в другой список\n"
+    "/matches — кто продаёт твои хотелки\n"
     "/sell TMT:67 — в продаю (/sell TMT:67 3 — три копии)\n"
     "/want Lightning Bolt — в вишлист (можно часть названия, в том числе по-русски)\n\n"
     "Коллекция: /add TMT:67 — добавить, /sub TMT:67 — убрать копию, /del TMT:67 — "
@@ -73,6 +73,10 @@ HELP_TEXT = (
 
 class WantFlow(StatesGroup):
     waiting = State()
+
+
+class ImportFlow(StatesGroup):
+    fixing = State()
 
 
 class Context:
@@ -86,6 +90,10 @@ class Context:
 
 
 ctx = Context()
+
+_imports: dict[int, ImportSession] = {}
+_import_counter = itertools.count(1)
+_view_pages: dict[tuple[int, str], int] = {}
 
 COMMANDS = [
     BotCommand(command="start", description="Что умеет бот"),
@@ -148,24 +156,6 @@ def entry_line(entry: CollectionEntry, card: Card | None) -> str:
     return card_title(name, f"{entry.set_code}:{entry.number}", entry.count)
 
 
-def render_collection(entries: list[CollectionEntry], card_for) -> str:
-    total = sum(entry.count for entry in entries)
-    header = (f"Коллекция: {total} {plural(total, 'карта', 'карты', 'карт')}, "
-              f"{len(entries)} {plural(len(entries), 'запись', 'записи', 'записей')}")
-    if not entries:
-        return header
-    by_set: dict[str, list[CollectionEntry]] = defaultdict(list)
-    for entry in entries:
-        by_set[entry.set_code].append(entry)
-    lines = [header]
-    for code in sorted(by_set):
-        lines.append("")
-        lines.append(code)
-        for entry in by_set[code]:
-            lines.append(f"  • {entry_line(entry, card_for(entry))}")
-    return "\n".join(lines)
-
-
 def parse_callback(data: str) -> tuple[str, int, int] | None:
     kind, _, rest = data.partition(":")
     if not rest:
@@ -184,35 +174,30 @@ def parse_callback(data: str) -> tuple[str, int, int] | None:
         return None
 
 
-def fit_lines(lines: list[str], budget: int) -> tuple[list[str], int]:
-    shown: list[str] = []
-    used = 0
-    for line in lines:
-        cost = len(line) + 1
-        if shown and used + cost > budget:
-            break
-        shown.append(line)
-        used += cost
-    return shown, len(lines) - len(shown)
-
-
-def entry_row(entry: CollectionEntry) -> list[InlineKeyboardButton]:
+def _item_row(kind: str, item_id: int, index: int) -> list[InlineKeyboardButton]:
+    mark = f" {index}"
+    move = InlineKeyboardButton(text="⇄", callback_data=f"mv:{kind}:{item_id}")
+    if kind == "want":
+        return [InlineKeyboardButton(text=f"🗑{mark}", callback_data=f"wdel:{item_id}"), move]
+    prefix = "s" if kind == "sale" else ""
     return [
-        InlineKeyboardButton(text="➖", callback_data=f"cnt:{entry.id}:-1"),
-        InlineKeyboardButton(text="➕", callback_data=f"cnt:{entry.id}:1"),
-        InlineKeyboardButton(text="🗑", callback_data=f"del:{entry.id}"),
+        InlineKeyboardButton(text=f"➖{mark}", callback_data=f"{prefix}cnt:{item_id}:-1"),
+        InlineKeyboardButton(text=f"➕{mark}", callback_data=f"{prefix}cnt:{item_id}:1"),
+        InlineKeyboardButton(text=f"🗑{mark}", callback_data=f"{prefix}del:{item_id}"),
+        move,
     ]
 
 
-def scan_keyboard(entries: list[CollectionEntry]) -> InlineKeyboardMarkup | None:
-    # кнопки только под одиночный результат: в пачке ряд ➖/➕/🗑 не привязать к карте
-    if len(entries) != 1:
-        return None
-    entry = entries[0]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        entry_row(entry),
-        [InlineKeyboardButton(text="В продажу", callback_data=f"sell:{entry.id}")],
-    ])
+def _page_row(kind: str, page: int, pages: int) -> list[InlineKeyboardButton]:
+    if pages <= 1:
+        return []
+    row: list[InlineKeyboardButton] = []
+    if page > 0:
+        row.append(InlineKeyboardButton(text="◀", callback_data=f"pg:{kind}:{page - 1}"))
+    row.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        row.append(InlineKeyboardButton(text="▶", callback_data=f"pg:{kind}:{page + 1}"))
+    return row
 
 
 def nav_rows(active: str | None = None) -> list[list[InlineKeyboardButton]]:
@@ -221,29 +206,38 @@ def nav_rows(active: str | None = None) -> list[list[InlineKeyboardButton]]:
     return [row, [InlineKeyboardButton(text="Матчи", callback_data="matches:show")]]
 
 
-def sale_keyboard(entries: list[SaleCard]) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
-    for entry in entries[:LIST_BUTTONS_LIMIT]:
-        label = entry.identity
-        rows.append([
-            InlineKeyboardButton(text=f"➖ {label} ×{entry.count}",
-                                 callback_data=f"scnt:{entry.id}:-1"),
-            InlineKeyboardButton(text="➕", callback_data=f"scnt:{entry.id}:1"),
-            InlineKeyboardButton(text="🗑", callback_data=f"sdel:{entry.id}"),
-        ])
-    rows.extend(nav_rows("sale"))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def _markup(rows: list[list[Button]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=button.text, callback_data=button.data) for button in row]
+        for row in rows])
 
 
-def wish_keyboard(items: list[WatchlistItem]) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
-    for item in items[:LIST_BUTTONS_LIMIT]:
-        name = item.name_ru or item.name_en
-        label = name if len(name) <= 40 else name[:39] + "…"
-        rows.append([InlineKeyboardButton(text=f"🗑 {label}",
-                                          callback_data=f"wdel:{item.card_id}")])
-    rows.extend(nav_rows("want"))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def _start_import(user_id: int, source: str, items: list[ImportItem]) -> ImportSession:
+    token = format(next(_import_counter) % 1296, "02x")
+    session = ImportSession(token=token, user_id=user_id, source=source, items=items)
+    _imports[user_id] = session
+    log.info("import started", extra={"user": user_id, "source": source,
+                                      "items": len(session.items),
+                                      "resolved": sum(1 for item in session.items if item.resolved)})
+    return session
+
+
+def _import_session(user_id: int, token: str) -> ImportSession | None:
+    session = _imports.get(user_id)
+    if session is None or session.token != token or not session.alive:
+        return None
+    return session
+
+
+def _import_view(session: ImportSession) -> tuple[str, InlineKeyboardMarkup]:
+    text = escape(import_text(session))
+    return text, _markup(import_buttons(session))
+
+
+def _page_bounds(total: int, page: int) -> tuple[int, int, int]:
+    pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    return page, pages, page * LIST_PAGE_SIZE
 
 
 def match_keyboard(group: MatchGroup) -> InlineKeyboardMarkup:
@@ -488,6 +482,34 @@ async def cb_want_pick(callback: CallbackQuery, state: FSMContext) -> None:
     await _add_wish_message(callback.message, user_id, name, edit=True)
 
 
+@router.message(ImportFlow.fixing, F.text, ~F.text.startswith("/"))
+async def on_import_fix(message: Message, state: FSMContext) -> None:
+    user_id = _ensure_user(message)
+    if user_id is None:
+        return
+    data = await state.get_data()
+    await state.clear()
+    session = _import_session(user_id, str(data.get("token", "")))
+    index = int(data.get("index", 0))
+    if session is None or session.item_at(index) is None:
+        await message.answer("Сессия устарела — пришли карты ещё раз.")
+        return
+    payload = (message.text or "").strip()
+    entry = (parse_card_list(payload) or [("", 0)])[0]
+    item = await _import_item_for(entry[0], max(1, entry[1])) if entry[0] else None
+    if item is None:
+        log.info("import fix: not resolved", extra={"user": user_id, "query": payload[:60]})
+        await message.answer(f"Не нашёл карту «{escape(payload)}» — попробуй другое написание "
+                             "или формат SET:номер.")
+        return
+    if item.count == 1:
+        item = item.with_count(session.item_at(index).count)
+    session.replace(index, item)
+    log.info("import fixed", extra={"user": user_id, "item": index, "card": item.title})
+    body, keyboard = _import_view(session)
+    await message.answer(body, parse_mode="HTML", reply_markup=keyboard)
+
+
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     user_id = _ensure_user(message)
@@ -573,6 +595,8 @@ async def on_unhandled(message: Message) -> None:
         if target is not None:
             await _relay_message(message, user_id, target)
             return
+        if await _try_text_import(message, user_id, text):
+            return
     log.info("unhandled message", extra={
         "user": user_id, "message_id": message.message_id,
         "content": message.content_type,
@@ -582,6 +606,317 @@ async def on_unhandled(message: Message) -> None:
             or message.chat.type != "private"):
         return
     await message.answer("Понимаю команды (/help) и медиа: пришли фото или видео карт.")
+
+
+async def _try_text_import(message: Message, user_id: int, text: str) -> bool:
+    if len(text) > LIST_TEXT_LIMIT:
+        return False
+    items = await _items_from_text(user_id, text)
+    if not items:
+        return False
+    session = _start_import(user_id, "списка", items)
+    body, keyboard = _import_view(session)
+    await message.answer(body, parse_mode="HTML", reply_markup=keyboard)
+    return True
+
+
+async def _item_identity(item: ImportItem) -> tuple[str, str] | None:
+    if item.identity:
+        return normalize_identity(item.identity)
+    if item.name:
+        return await _identity_by_name(item.name)
+    return None
+
+
+async def _item_card(item: ImportItem) -> Card | None:
+    if item.identity:
+        identity = normalize_identity(item.identity)
+        if identity is not None:
+            return await _resolve_quiet(*identity)
+    if item.name:
+        return await _card_by_name(item.name)
+    return None
+
+
+async def _apply_import(session: ImportSession, target: str) -> str:
+    added = 0
+    entries = 0
+    skipped: list[str] = []
+    sale_ids: list[int] = []
+    wish_added = False
+    for item in session.items:
+        if target == "want":
+            card = await _item_card(item)
+            if card is None or not card.name_en:
+                skipped.append(item.title)
+                continue
+            if ctx.db.add_wish(session.user_id, card):
+                wish_added = True
+                added += 1
+                entries += 1
+            else:
+                skipped.append(f"{card.name_ru or card.name_en} (уже в вишлисте)")
+            continue
+        identity = await _item_identity(item)
+        if identity is None:
+            skipped.append(item.title)
+            continue
+        code, number = identity
+        if target == "collection":
+            entry = ctx.db.change_count(session.user_id, code, number, item.count)
+            if entry is None:
+                skipped.append(item.title)
+                continue
+            added += item.count
+            entries += 1
+            continue
+        card = await _resolve_quiet(code, number)
+        sale = ctx.db.add_sale(session.user_id, code, number,
+                               name_norm=card.name_norm if card else "",
+                               name_en=card.name_en if card else None,
+                               name_ru=card.name_ru if card else None, count=item.count)
+        sale_ids.append(sale.id)
+        added += item.count
+        entries += 1
+    _imports.pop(session.user_id, None)
+    log.info("import applied", extra={"user": session.user_id, "target": target,
+                                      "cards": added, "entries": entries,
+                                      "skipped": len(skipped)})
+    if sale_ids:
+        await _push_match_updates(ctx.db.matching_buyers(sale_ids))
+    if wish_added:
+        await _push_match_updates([session.user_id])
+    return result_text(target, added, entries, skipped)
+
+
+@router.callback_query(F.data.startswith("imp:"))
+async def cb_import(callback: CallbackQuery, state: FSMContext) -> None:
+    user_id = _ensure_user_obj(callback.from_user)
+    parts = (callback.data or "").split(":")
+    if user_id is None or len(parts) < 3:
+        await callback.answer()
+        return
+    action, token = parts[1], parts[2]
+    session = _import_session(user_id, token)
+    if session is None:
+        log.info("import callback: stale session", extra={"user": user_id, "action": action})
+        await callback.answer("Сессия устарела — пришли карты ещё раз", show_alert=True)
+        return
+    log.info("callback import", extra={"user": user_id, "action": action,
+                                       "items": len(session.items)})
+    if action == "page":
+        session.page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        text, keyboard = _import_view(session)
+        await _edit_message(callback, text, keyboard)
+        await callback.answer()
+        return
+    if action == "cancel":
+        _imports.pop(user_id, None)
+        await state.clear()
+        await _edit_message(callback, "Отменено, ничего не добавил.", None)
+        await callback.answer()
+        return
+    index = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    item = session.item_at(index)
+    if action in ("drop", "fix", "cand") and item is None:
+        await callback.answer("Этой строки уже нет", show_alert=True)
+        text, keyboard = _import_view(session)
+        await _edit_message(callback, text, keyboard)
+        return
+    if action == "drop":
+        dropped = session.drop(index)
+        await state.clear()
+        log.info("import drop", extra={"user": user_id, "item": dropped.title if dropped else None})
+        text, keyboard = _import_view(session)
+        await _edit_message(callback, text, keyboard)
+        await callback.answer("Убрал строку" if dropped else "Строки уже нет")
+        return
+    if action == "fix":
+        if item.candidates:
+            rows = [[InlineKeyboardButton(text=name,
+                                          callback_data=f"imp:cand:{token}:{index}:{position}")]
+                    for position, name in enumerate(item.candidates)]
+            rows.append([InlineKeyboardButton(text="Назад",
+                                              callback_data=f"imp:page:{token}:{session.page}")])
+            await callback.message.edit_text(
+                f"№{index}: «{escape(item.query)}» — {len(item.candidates)} совпадений, "
+                "выбери нужное:", parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await callback.answer()
+            return
+        await state.set_state(ImportFlow.fixing)
+        await state.update_data(token=token, index=index)
+        await callback.answer()
+        await callback.message.answer(
+            f"№{index}: напиши название карты или печать SET:номер — можно по-русски, "
+            "можно с количеством.")
+        return
+    if action == "cand":
+        position = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else -1
+        if not 0 <= position < len(item.candidates):
+            await callback.answer("Подсказка устарела", show_alert=True)
+            return
+        chosen = await _name_item(item.candidates[position], item.count,
+                                  item.candidates[position], confidence=1.0)
+        session.replace(index, chosen)
+        log.info("import resolved by candidate", extra={"user": user_id, "item": index,
+                                                        "card": chosen.name})
+        await callback.answer(f"Выбрал: {chosen.name_ru or chosen.name}")
+        text, keyboard = _import_view(session)
+        await _edit_message(callback, text, keyboard)
+        return
+    if action == "add":
+        target = parts[3] if len(parts) > 3 else ""
+        if target not in IMPORT_TARGETS:
+            await callback.answer()
+            return
+        text = await _apply_import(session, target)
+        await state.clear()
+        with contextlib.suppress(Exception):
+            await callback.message.edit_text(
+                escape(text), parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text=label, callback_data=f"view:{kind}")
+                    for kind, label in IMPORT_TARGETS.items()]]))
+        await callback.answer("Готово")
+        return
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("pg:"))
+async def cb_page(callback: CallbackQuery) -> None:
+    user_id = _ensure_user_obj(callback.from_user)
+    parts = (callback.data or "").split(":")
+    if user_id is None or len(parts) != 3 or parts[1] not in VIEW_KINDS:
+        await callback.answer()
+        return
+    page = int(parts[2]) if parts[2].isdigit() else 0
+    log.info("callback page", extra={"user": user_id, "kind": parts[1], "page": page})
+    text, keyboard = await _render_view(user_id, parts[1], page)
+    await _edit_message(callback, text, keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+async def _item_label(user_id: int, kind: str, item_id: int) -> str | None:
+    if kind == "collection":
+        entry = ctx.db.entry_by_id(user_id, item_id)
+        if entry is None:
+            return None
+        return entry_line(entry, ctx.db.cached_print(entry.set_code, entry.number))
+    if kind == "sale":
+        entry = ctx.db.sale_by_id(user_id, item_id)
+        return sale_label(entry) if entry else None
+    item = next((row for row in ctx.db.watchlist(user_id) if row.card_id == item_id), None)
+    return (item.name_ru or item.name_en) if item else None
+
+
+@router.callback_query(F.data.startswith("mv:"))
+async def cb_move_menu(callback: CallbackQuery) -> None:
+    user_id = _ensure_user_obj(callback.from_user)
+    parts = (callback.data or "").split(":")
+    if user_id is None or len(parts) != 3 or parts[1] not in VIEW_KINDS or not parts[2].isdigit():
+        await callback.answer()
+        return
+    kind, item_id = parts[1], int(parts[2])
+    label = await _item_label(user_id, kind, item_id)
+    if label is None:
+        await callback.answer("Записи уже нет", show_alert=True)
+        return
+    rows = [[InlineKeyboardButton(text=VIEW_KINDS[target],
+                                  callback_data=f"mvt:{target}:{kind}:{item_id}")]
+            for target in VIEW_KINDS if target != kind]
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data=f"view:{kind}")])
+    await callback.message.edit_text(f"Куда перенести: {escape(label)}?", parse_mode="HTML",
+                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mvt:"))
+async def cb_move_apply(callback: CallbackQuery) -> None:
+    user_id = _ensure_user_obj(callback.from_user)
+    parts = (callback.data or "").split(":")
+    if (user_id is None or len(parts) != 4 or parts[1] not in VIEW_KINDS
+            or parts[2] not in VIEW_KINDS or not parts[3].isdigit()):
+        await callback.answer()
+        return
+    target, kind, item_id = parts[1], parts[2], int(parts[3])
+    ok, message = await _move_item(user_id, kind, item_id, target)
+    log.info("callback move", extra={"user": user_id, "from": kind, "to": target,
+                                     "item": item_id, "ok": ok})
+    await callback.answer(message, show_alert=not ok)
+    text, keyboard = await _render_view(user_id, kind)
+    await _edit_message(callback, text, keyboard)
+
+
+async def _move_item(user_id: int, kind: str, item_id: int, target: str) -> tuple[bool, str]:
+    if kind == target:
+        return False, "Это тот же список"
+    if kind == "collection":
+        entry = ctx.db.entry_by_id(user_id, item_id)
+        if entry is None:
+            return False, "Записи уже нет"
+        card = ctx.db.cached_print(entry.set_code, entry.number) or await _resolve_quiet(
+            entry.set_code, entry.number)
+        if target == "sale":
+            sale = ctx.db.add_sale(user_id, entry.set_code, entry.number,
+                                   name_norm=card.name_norm if card else "",
+                                   name_en=card.name_en if card else None,
+                                   name_ru=card.name_ru if card else None, count=entry.count)
+            ctx.db.remove_by_id(user_id, entry.id)
+            await _push_match_updates(ctx.db.matching_buyers([sale.id]))
+            return True, f"В продаю: {sale_label(sale)}"
+        if card is None:
+            return False, "Не нашёл карту в Scryfall"
+        added = ctx.db.add_wish(user_id, card)
+        ctx.db.remove_by_id(user_id, entry.id)
+        if added:
+            await _push_match_updates([user_id])
+        return True, f"В вишлист: {card.name_ru or card.name_en}"
+    if kind == "sale":
+        entry = ctx.db.sale_by_id(user_id, item_id)
+        if entry is None:
+            return False, "Записи уже нет"
+        if target == "collection":
+            updated = ctx.db.change_count(user_id, entry.set_code, entry.number, entry.count)
+            ctx.db.remove_sale(user_id, entry.id)
+            if updated is None:
+                return False, "Не смог перенести"
+            card = ctx.db.cached_print(updated.set_code, updated.number)
+            return True, f"В коллекцию: {entry_line(updated, card)}"
+        card = ctx.db.cached_print(entry.set_code, entry.number) or await _resolve_quiet(
+            entry.set_code, entry.number)
+        if card is None or not card.name_en:
+            return False, "Не нашёл карту в Scryfall"
+        added = ctx.db.add_wish(user_id, card)
+        ctx.db.remove_sale(user_id, entry.id)
+        if added:
+            await _push_match_updates([user_id])
+        return True, f"В вишлист: {card.name_ru or card.name_en}"
+    item = next((row for row in ctx.db.watchlist(user_id) if row.card_id == item_id), None)
+    if item is None:
+        return False, "Карты уже нет в вишлисте"
+    card = await _card_by_name(item.name_en)
+    if card is None or not card.set_code or not card.collector_no:
+        return False, "Не нашёл печать в Scryfall"
+    code, number = card.set_code.upper(), normalize_number(card.collector_no)
+    if target == "collection":
+        updated = ctx.db.change_count(user_id, code, number, 1)
+        if updated is None:
+            return False, "Не смог перенести"
+        result = f"В коллекцию: {entry_line(updated, card)}"
+    else:
+        sale = ctx.db.add_sale(user_id, code, number, name_norm=card.name_norm,
+                               name_en=card.name_en, name_ru=card.name_ru, count=1)
+        await _push_match_updates(ctx.db.matching_buyers([sale.id]))
+        result = f"В продаю: {sale_label(sale)}"
+    ctx.db.remove_from_watchlist(user_id, item.card_id)
+    ctx.db.invalidate_lot_matches()
+    return True, result
 
 
 @router.callback_query(F.data.startswith("cnt:"))
@@ -604,9 +939,11 @@ async def cb_count(callback: CallbackQuery) -> None:
     updated = ctx.db.change_count(callback.from_user.id, entry.set_code, entry.number, delta)
     if updated is None:
         await callback.answer(f"{entry.set_code}:{entry.number} — удалена (количество дошло до нуля).")
-        return
-    card = ctx.db.cached_print(updated.set_code, updated.number)
-    await callback.answer(entry_line(updated, card))
+    else:
+        card = ctx.db.cached_print(updated.set_code, updated.number)
+        await callback.answer(entry_line(updated, card))
+    text, keyboard = await _render_view(callback.from_user.id, "collection")
+    await _edit_message(callback, text, keyboard)
 
 
 @router.callback_query(F.data.startswith("del:"))
@@ -620,6 +957,8 @@ async def cb_delete(callback: CallbackQuery) -> None:
     log.info("callback del", extra={"user": callback.from_user.id, "entry": parsed[1]})
     removed = ctx.db.remove_by_id(callback.from_user.id, parsed[1])
     await callback.answer("Удалил." if removed else "Запись уже удалена.", show_alert=not removed)
+    text, keyboard = await _render_view(callback.from_user.id, "collection")
+    await _edit_message(callback, text, keyboard)
 
 
 @router.callback_query(F.data.startswith("view:"))
@@ -630,7 +969,7 @@ async def cb_view(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     log.info("callback view", extra={"user": user_id, "kind": kind})
-    text, keyboard = await _render_view(user_id, kind)
+    text, keyboard = await _render_view(user_id, kind, 0)
     await _edit_message(callback, text, keyboard)
     await callback.answer()
 
@@ -704,32 +1043,6 @@ async def cb_want_delete(callback: CallbackQuery) -> None:
     if removed:
         text, keyboard = await _render_view(user_id, "want")
         await _edit_message(callback, text, keyboard)
-
-
-@router.callback_query(F.data.startswith("sell:"))
-async def cb_sell_entry(callback: CallbackQuery) -> None:
-    user_id = _ensure_user_obj(callback.from_user)
-    parsed = parse_callback(callback.data or "")
-    if user_id is None or parsed is None or parsed[0] != "sell":
-        await callback.answer()
-        return
-    entry = ctx.db.entry_by_id(user_id, parsed[1])
-    if entry is None:
-        await callback.answer("Запись уже удалена", show_alert=True)
-        return
-    card = ctx.db.cached_print(entry.set_code, entry.number) or await _resolve_quiet(
-        entry.set_code, entry.number)
-    sale = ctx.db.add_sale(user_id, entry.set_code, entry.number,
-                           name_norm=card.name_norm if card else "",
-                           name_en=card.name_en if card else None,
-                           name_ru=card.name_ru if card else None, count=entry.count)
-    log.info("callback sell entry", extra={"user": user_id, "entry": entry.id,
-                                           "sale": sale.id, "count": sale.count})
-    await callback.answer(f"В продаю: {sale_label(sale)}")
-    with contextlib.suppress(Exception):
-        await callback.message.edit_reply_markup(
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[entry_row(entry)]))
-    await _push_match_updates(ctx.db.matching_buyers([sale.id]))
 
 
 @router.callback_query(F.data.startswith("ignore:"))
@@ -832,51 +1145,118 @@ async def _run_scan(path: Path, user_id: int) -> dict:
 async def _apply_scan(placeholder: Message, user_id: int, report: dict) -> None:
     cards = report_cards(report)
     prints = [card for card in cards if card.set_code and card.number]
-    unknown = len(cards) - len(prints)
-    deltas: dict[tuple[str, str], int] = defaultdict(int)
-    for card in prints:
-        deltas[(card.set_code, card.number)] += 1
     log.info("scan report", extra={
-        "user": user_id, "cards": len(cards), "prints": len(prints), "unknown": unknown,
-        "deltas": " ".join(f"{code}:{number}+{added}"
-                           for (code, number), added in sorted(deltas.items())) or "-",
+        "user": user_id, "cards": len(cards), "prints": len(prints),
+        "unknown": len(cards) - len(prints),
+        "identities": " ".join(f"{card.set_code}:{card.number}" for card in prints) or "-",
     })
-    names: dict[tuple[str, str], Card] = {}
+    if not cards:
+        await _edit_or_answer(placeholder, "Карт не нашёл — пришли снимок, где видна карточка "
+                                           "целиком, или список названий строками.")
+        return
+    items = await _items_from_scan(user_id, cards)
+    session = _start_import(user_id, "скана", items)
+    text, keyboard = _import_view(session)
+    await _edit_or_answer(placeholder, text, keyboard)
+
+
+async def _edit_or_answer(message: Message, text: str,
+                          keyboard: InlineKeyboardMarkup | None = None) -> None:
     try:
-        names = await ctx.resolver.resolve_missing(list(deltas))
+        await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
     except Exception:
-        log.exception("print names resolve failed", extra={"user": user_id})
-    entries: list[CollectionEntry] = []
-    for (code, number), added in sorted(deltas.items()):
-        entry = ctx.db.change_count(user_id, code, number, added)
-        if entry is not None:
-            entries.append(entry)
-    parts: list[str] = []
-    if entries:
-        lines = [f"• {escape(entry_line(entry, names.get((entry.set_code, entry.number))))}"
-                 for entry in entries]
-        shown, hidden = fit_lines(lines, LIST_TEXT_LIMIT)
-        body = "Добавил:\n" + "\n".join(shown)
-        if hidden:
-            body += f"\n… и ещё {hidden} {plural(hidden, 'запись', 'записи', 'записей')} — весь список: /list"
-        parts.append(body)
-    if not prints and unknown:
-        parts.append(f"Карт не распознал ({unknown}): сними ближе к нижнему левому углу и без бликов.")
-    elif unknown:
-        parts.append(f"Ещё {unknown} не распознал — блики и наклон честно уходят в unknown, "
-                     "а не в чужую карту.")
-    if not parts:
-        parts.append("Карт не нашёл — пришли снимок, где видна карточка целиком.")
-    if len(entries) > 1:
-        parts.append("Ошибся в пачке — убери копию: /sub TMT:67, запись целиком: /del TMT:67.")
-    text = "\n\n".join(parts)
-    keyboard = scan_keyboard(entries)
-    try:
-        await placeholder.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
-    except Exception:
-        log.exception("scan result edit failed", extra={"user": user_id})
+        log.exception("import edit failed")
         with contextlib.suppress(Exception):
-            await placeholder.answer(text, parse_mode="HTML", reply_markup=keyboard)
+            await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def _items_from_scan(user_id: int, cards) -> list[ImportItem]:
+    prints = [(card.set_code, card.number) for card in cards if card.set_code and card.number]
+    names: dict[tuple[str, str], Card] = {}
+    if prints:
+        try:
+            names = await ctx.resolver.resolve_missing(prints)
+        except Exception:
+            log.exception("scan names resolve failed", extra={"user": user_id})
+    merged: dict[str, ImportItem] = {}
+    for card in cards:
+        if card.set_code and card.number:
+            identity = f"{card.set_code}:{card.number}"
+            found = names.get((card.set_code, card.number))
+            key = identity
+            item = ImportItem(query=identity, identity=identity,
+                              name=found.name_en if found else None,
+                              name_ru=found.name_ru if found else None,
+                              confidence=card.confidence,
+                              note="" if found else "печати нет в Scryfall")
+        elif card.name:
+            key = f"name:{normalize(card.name)}"
+            item = ImportItem(query=card.name, name=card.name, confidence=card.confidence,
+                              note="по названию")
+        else:
+            key = ""
+            item = ImportItem(query="", note="не разобрал печать")
+        if not key:
+            merged[f"unknown:{len(merged)}"] = item
+            continue
+        existing = merged.get(key)
+        merged[key] = existing.with_count(existing.count + item.count) if existing else item
+    return list(merged.values())
+
+
+async def _items_from_text(user_id: int, text: str) -> list[ImportItem] | None:
+    entries = parse_card_list(text)
+    if not entries:
+        return None
+    items: list[ImportItem] = []
+    for query, count in entries:
+        item = await _import_item_for(query, count)
+        if item is not None:
+            items.append(item)
+    attempted = len(entries)
+    log.info("text import parsed", extra={"user": user_id, "entries": attempted,
+                                          "resolved": len(items)})
+    if not items:
+        return None
+    return items
+
+
+async def _import_item_for(query: str, count: int) -> ImportItem | None:
+    identity = normalize_identity(query)
+    if identity is not None:
+        code, number = identity
+        card = await _resolve_quiet(code, number)
+        return ImportItem(query=query, count=count, identity=f"{code}:{number}",
+                          name=card.name_en if card else None,
+                          name_ru=card.name_ru if card else None,
+                          confidence=0.9 if card else 0.5,
+                          note="" if card else "печати нет в Scryfall")
+    candidates = await _want_candidates(query)
+    exact = next((name for name in candidates if normalize(name) == normalize(query)), None)
+    if exact is not None:
+        return await _name_item(query, count, exact, confidence=0.9)
+    if len(candidates) > 1:
+        return ImportItem(query=query, count=count, candidates=tuple(candidates[:SUGGEST_LIMIT]),
+                          note="несколько совпадений")
+    if candidates:
+        return await _name_item(query, count, candidates[0], confidence=0.5,
+                                note="похоже на это")
+    known = ctx.db.find_card(query.strip())
+    if known is not None and known.name_en:
+        return await _name_item(query, count, known.name_en, confidence=0.4,
+                                note="из общего каталога")
+    return None
+
+
+async def _name_item(query: str, count: int, name: str, *, confidence: float,
+                     note: str = "") -> ImportItem:
+    card = await _card_by_name(name)
+    if card is None:
+        return ImportItem(query=query, count=count, name=name, confidence=confidence, note=note)
+    identity = (f"{card.set_code.upper()}:{normalize_number(card.collector_no)}"
+                if card.set_code and card.collector_no else None)
+    return ImportItem(query=query, count=count, identity=identity, name=card.name_en,
+                      name_ru=card.name_ru, confidence=confidence, note=note)
 
 
 async def _resolve_quiet(set_code: str, number: str) -> Card | None:
@@ -1022,16 +1402,37 @@ async def _add_wish_message(message: Message, user_id: int, name: str,
         await _push_match_updates([user_id])
 
 
-async def _render_view(user_id: int, kind: str) -> tuple[str, InlineKeyboardMarkup]:
+def _page_header(kind: str, cards: int, entries: int, page: int, pages: int) -> str:
+    if kind == "want":
+        head = f"{VIEW_KINDS['want']}: {cards} {plural(cards, 'карта', 'карты', 'карт')}"
+    else:
+        head = (f"{VIEW_KINDS[kind]}: {cards} {plural(cards, 'карта', 'карты', 'карт')}, "
+                f"{entries} {plural(entries, 'запись', 'записи', 'записей')}")
+    if pages > 1:
+        head += f"\nСтраница {page + 1} из {pages}"
+    return head
+
+
+async def _render_view(user_id: int, kind: str,
+                       page: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    if page is None:
+        page = _view_pages.get((user_id, kind), 0)
     if kind == "collection":
         entries = ctx.db.list_cards(user_id)
-        text = render_collection(entries, lambda entry: ctx.db.cached_print(entry.set_code, entry.number))
-        if not entries:
-            text += "\n\nПришли фото карт — и я начну её наполнять."
-        if len(text) > LIST_TEXT_LIMIT:
-            text = text[:LIST_TEXT_LIMIT].rsplit("\n", 1)[0] + "\n…"
-        return escape(text), InlineKeyboardMarkup(inline_keyboard=nav_rows("collection"))
-    if kind == "sale":
+        page, pages, start = _page_bounds(len(entries), page)
+        chunk = entries[start:start + LIST_PAGE_SIZE]
+        cards = sum(entry.count for entry in entries)
+        lines = [f"{start + offset}. "
+                 f"{entry_line(entry, ctx.db.cached_print(entry.set_code, entry.number))}"
+                 for offset, entry in enumerate(chunk, start=1)]
+        text = _page_header(kind, cards, len(entries), page, pages)
+        if lines:
+            text += "\n\n" + "\n".join(lines)
+        else:
+            text += "\n\nПусто. Пришли фото карт, список названий строками или /add TMT:67."
+        rows = [_item_row(kind, entry.id, start + offset)
+                for offset, entry in enumerate(chunk, start=1)]
+    elif kind == "sale":
         entries = ctx.db.list_sale(user_id)
         missing = [(entry.set_code, entry.number) for entry in entries
                    if not entry.name_norm and entry.set_code and entry.number]
@@ -1043,23 +1444,39 @@ async def _render_view(user_id: int, kind: str) -> tuple[str, InlineKeyboardMark
                 names = {}
             if names and ctx.db.fill_sale_names(user_id, names):
                 entries = ctx.db.list_sale(user_id)
-        text = render_sale_list(entries)
-        if len(entries) > LIST_BUTTONS_LIMIT:
-            text += f"\n\n…кнопки только для первых {LIST_BUTTONS_LIMIT} записей."
-        if len(text) > LIST_TEXT_LIMIT:
-            text = text[:LIST_TEXT_LIMIT].rsplit("\n", 1)[0] + "\n…"
-        text = f"{escape(text)}\n\n{escape(SALE_NOTE)}"
-        return text, sale_keyboard(entries)
-    if kind == "want":
+        page, pages, start = _page_bounds(len(entries), page)
+        chunk = entries[start:start + LIST_PAGE_SIZE]
+        cards = sum(entry.count for entry in entries)
+        lines = [f"{start + offset}. {sale_label(entry)}"
+                 for offset, entry in enumerate(chunk, start=1)]
+        text = _page_header(kind, cards, len(entries), page, pages)
+        if lines:
+            text += "\n\n" + "\n".join(lines)
+        else:
+            text += "\n\nПусто. " + SALE_NOTE
+        rows = [_item_row(kind, entry.id, start + offset)
+                for offset, entry in enumerate(chunk, start=1)]
+    elif kind == "want":
         items = ctx.db.watchlist(user_id)
-        text = render_wishlist(items)
-        if len(items) > LIST_BUTTONS_LIMIT:
-            text += f"\n\n…кнопки только для первых {LIST_BUTTONS_LIMIT} карт."
-        if len(text) > LIST_TEXT_LIMIT:
-            text = text[:LIST_TEXT_LIMIT].rsplit("\n", 1)[0] + "\n…"
-        text = f"{escape(text)}\n\n{escape(WANT_NOTE)}"
-        return text, wish_keyboard(items)
-    raise ValueError(f"unknown view {kind!r}")
+        page, pages, start = _page_bounds(len(items), page)
+        chunk = items[start:start + LIST_PAGE_SIZE]
+        lines = [f"{start + offset}. {item.name_ru or item.name_en}"
+                 for offset, item in enumerate(chunk, start=1)]
+        text = _page_header(kind, len(items), len(items), page, pages)
+        if lines:
+            text += "\n\n" + "\n".join(lines)
+        else:
+            text += "\n\nПусто. " + WANT_NOTE
+        rows = [_item_row(kind, item.card_id, start + offset)
+                for offset, item in enumerate(chunk, start=1)]
+    else:
+        raise ValueError(f"unknown view {kind!r}")
+    _view_pages[(user_id, kind)] = page
+    nav = _page_row(kind, page, pages)
+    if nav:
+        rows.append(nav)
+    rows.extend(nav_rows(kind))
+    return escape(text), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _edit_message(callback: CallbackQuery, text: str,

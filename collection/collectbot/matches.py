@@ -3,14 +3,13 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from topbot.messages import plural
-from topbot.models import WatchlistItem
 
 from .models import MatchGroup, MatchedCard, SaleCard
 
 DM_TEXT_LIMIT = 600
 MATCH_CARDS_LIMIT = 10
-SALE_NOTE = ("Добавить: /sell TMT:67 (или /sell TMT:67 3), а под одиночным сканом — "
-             "кнопка «В продажу».")
+SALE_NOTE = ("Добавить: /sell TMT:67 (или /sell TMT:67 3) или пришли карты — "
+             "спрошу, в какой список их положить.")
 WANT_NOTE = "Добавить: /want Lightning Bolt (можно часть названия, в том числе по-русски)."
 
 
@@ -74,31 +73,3 @@ def relay_text(buyer_label: str, group: MatchGroup) -> str:
               f"{plural(count, 'карту', 'карты', 'карт')} из вишлиста:")
     return "\n".join([header, *match_lines(group),
                       "Ответь на это сообщение — бот перешлёт ответ покупателю."])
-
-
-def render_sale_list(entries: list[SaleCard]) -> str:
-    total = sum(entry.count for entry in entries)
-    header = (f"🏷 Продаю: {total} {plural(total, 'карта', 'карты', 'карт')}, "
-              f"{len(entries)} {plural(len(entries), 'запись', 'записи', 'записей')}")
-    if not entries:
-        return header
-    by_set: dict[str, list[SaleCard]] = {}
-    for entry in entries:
-        by_set.setdefault(entry.set_code, []).append(entry)
-    lines = [header]
-    for code in sorted(by_set):
-        lines.append("")
-        lines.append(code)
-        for entry in by_set[code]:
-            lines.append(f"  • {sale_label(entry)}")
-    return "\n".join(lines)
-
-
-def render_wishlist(items: list[WatchlistItem]) -> str:
-    header = f"⭐ Хочу: {len(items)} {plural(len(items), 'карта', 'карты', 'карт')}"
-    if not items:
-        return header
-    lines = [header]
-    for item in items:
-        lines.append(f"  • {item.name_ru or item.name_en}")
-    return "\n".join(lines)
