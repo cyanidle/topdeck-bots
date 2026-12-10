@@ -37,7 +37,7 @@ class ImportItem:
 
     @property
     def resolved(self) -> bool:
-        return bool(self.identity or self.name)
+        return bool(self.name)
 
     @property
     def title(self) -> str:

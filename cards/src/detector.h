@@ -48,6 +48,11 @@ struct DetectorParams {
   double layoutAspectMax = 0.95;
   double layoutMinEdgeCoverage = 0.40;
   int layoutMinCoveredEdges = 2;
+  // The frame's line lengths cut the long cross-card lines, so a gap may not exceed this share
+  // of the frame's longer side when it is used to estimate the card size.
+  double layoutMaxGapShare = 0.75;
+  int layoutContourClosePx = 5;
+  double layoutMinSidePx = 8.0;
   double layoutLineLengthCluster = 0.10;
   double layoutLineGapCluster = 0.08;
   double layoutQuadSizeMin = 0.75;

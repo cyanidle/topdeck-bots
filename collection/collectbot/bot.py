@@ -658,7 +658,7 @@ async def _apply_import(session: ImportSession, target: str) -> str:
                 skipped.append(f"{card.name_ru or card.name_en} (уже в вишлисте)")
             continue
         identity = await _item_identity(item)
-        if identity is None:
+        if identity is None or not item.resolved:
             skipped.append(item.title)
             continue
         code, number = identity
@@ -705,7 +705,8 @@ async def cb_import(callback: CallbackQuery, state: FSMContext) -> None:
     log.info("callback import", extra={"user": user_id, "action": action,
                                        "items": len(session.items)})
     if action == "page":
-        session.page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        session.page = max(0, min(page, session.pages - 1))
         text, keyboard = _import_view(session)
         await _edit_message(callback, text, keyboard)
         await callback.answer()
@@ -739,7 +740,8 @@ async def cb_import(callback: CallbackQuery, state: FSMContext) -> None:
             rows.append([InlineKeyboardButton(text="Назад",
                                               callback_data=f"imp:page:{token}:{session.page}")])
             await callback.message.edit_text(
-                f"№{index}: «{escape(item.query)}» — {len(item.candidates)} совпадений, "
+                f"№{index}: «{escape(item.query)}» — "
+                f"{len(item.candidates)} {plural(len(item.candidates), 'совпадение', 'совпадения', 'совпадений')}, "
                 "выбери нужное:", parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
             await callback.answer()

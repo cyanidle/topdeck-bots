@@ -265,7 +265,7 @@ double snapQuadToBorder(const cv::Mat &gray, Quad *q, double cardDim, const Dete
     const cv::Point2f a = (*q)[i];
     const cv::Point2f b = (*q)[(i + 1) % 4];
     const double len = cv::norm(b - a);
-    if (len < 8.0) return 0.0;
+    if (len < p.layoutMinSidePx) return 0.0;
     const cv::Point2f d(static_cast<float>((b.x - a.x) / len), static_cast<float>((b.y - a.y) / len));
     const cv::Point2f inward(-d.y, d.x);
     const double offset = snapSideToBorder(gray, a, b, inward, cardDim, p);
@@ -491,7 +491,8 @@ std::vector<Detection> contourCandidates(const cv::Mat &edges, cv::Size frame,
   std::vector<Detection> out;
   cv::Mat closed;
   cv::morphologyEx(edges, closed, cv::MORPH_CLOSE,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+                   cv::getStructuringElement(cv::MORPH_RECT,
+                                             cv::Size(p.layoutContourClosePx, p.layoutContourClosePx)));
   std::vector<std::vector<cv::Point>> contours;
   cv::findContours(closed, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
   const double frameArea = static_cast<double>(frame.width) * frame.height;
@@ -716,7 +717,7 @@ std::vector<Detection> CardDetector::detectLayout(const cv::Mat &bgr, cv::Mat *e
   for (const auto &l : horizontal) horizontalPos.push_back((l.a.y + l.b.y) / 2.0);
   for (const auto &l : vertical) verticalPos.push_back((l.a.x + l.b.x) / 2.0);
   const double minSide = p_.minSideFraction * std::min(work.cols, work.rows);
-  const double maxGap = 0.75 * std::max(work.cols, work.rows);
+  const double maxGap = p_.layoutMaxGapShare * std::max(work.cols, work.rows);
   double cardHeight = dominantLineLength(vertical, minSide, p_.layoutLineLengthCluster);
   if (cardHeight <= 0.0) {
     cardHeight = dominantLineGap(horizontalPos, minSide, maxGap, p_.layoutLineGapCluster);
