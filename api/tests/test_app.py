@@ -73,7 +73,7 @@ class ApiHttpTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await public.aclose()
 
-    async def test_mount_prefixes(self):
+    async def test_api_prefix(self):
         client = HttpCardsClient(self.server.url + "/api", TOKEN)
         try:
             self.assertEqual((await client.health())["status"], "ok")
@@ -87,6 +87,8 @@ class ApiHttpTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.status, 401)
         finally:
             await client.aclose()
+
+    async def test_retired_bots_prefix_is_404(self):
         retired = HttpCardsClient(self.server.url + "/api/bots", TOKEN)
         try:
             with self.assertRaises(CardsError) as caught:
