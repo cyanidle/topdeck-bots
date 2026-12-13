@@ -160,7 +160,7 @@ mkdir -p ~/vendor && cp /path/to/xray ~/vendor/xray && chmod +x ~/vendor/xray   
 ./deploy/systemd/install.sh --now                                # юниты + linger + запуск; ставит только то, что есть на хосте
 ```
 
-`install.sh` ставит `topbot.service` всегда, `xray.service` — если находит бинарник Xray (иначе бот ходит напрямую, а зависимость от xray не прописывается), юниты суточного бэкапа — если есть `/data`. Без туннеля в `.env` достаточно `TELEGRAM_PROXY=` и `SCRYFALL_PROXY=` (пустое значение = прямое соединение), `TD_PROXY_SUB_URL` тогда не нужен.
+`install.sh` ставит `topdeck-bots.service` всегда — один user-юнит поднимает **оба** бота (`topbot` и `collectbot` через `deploy/run_bots.sh`), `xray.service` — если находит бинарник Xray (иначе боты ходят напрямую, а зависимость от xray не прописывается), юниты суточного бэкапа аукционной БД — если есть `/data`. Без туннеля в `.env` достаточно `TELEGRAM_PROXY=` и `SCRYFALL_PROXY=` (пустое значение = прямое соединение), `TD_PROXY_SUB_URL` тогда не нужен.
 
 Если в системе нет пакета `python3-venv` (на Ubuntu 24.04+/25.04 `ensurepip` вырезан, а `sudo apt install python3.13-venv` недоступен) — venv собирается без pip, дальше pip бутстрапится официальным скриптом:
 
@@ -173,22 +173,22 @@ curl -sS -o /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py && .venv/bin/py
 Интерпретатор — Python 3.10 и новее. Верхних границ у зависимостей нет: на 3.10 `pip` берёт последние релизы, где 3.10 ещё поддерживается (проверено: `aiogram` 3.31, `fastapi` 0.162 — `aiogram` 3.32+ и `fastapi` 0.163+ требуют 3.11+), на 3.11+ — самые свежие; тесты зелёные на 3.10 и 3.13.
 
 * `xray.service` — `Type=simple`, `%h/vendor/xray run -c %h/topdeck-bots/auctions/deploy/xray.config.json`, `After=`/`Wants=network-online.target`, `Restart=on-failure`, `RestartSec=5`. Конфиг в git не хранится (`.gitignore`), поэтому на чистом хосте его надо отрендерить заранее (`vpn.sh render` или `vpn.sh refresh`) либо положить готовый файл. Под systemd не запускать ещё и `./deploy/vpn.sh up`: `vpn.sh` демонизирует ядро сам и пишет `data/xray.pid`, из-за чего два процесса подерутся за порты 1080/1081; `vpn.sh status`/`logs` при этом остаются рабочими, но pid-файла нет, поэтому `status` покажет `xray: stopped` (SOCKS-проверку Telegram он всё равно делает).
-* `topbot.service` — `Type=simple`, `WorkingDirectory=%h/topdeck-bots/auctions`, `ExecStart=…/topbot.sh` (скрипт делает `exec python -m topbot`), `After=`/`Wants=xray.service`, `Restart=on-failure`, `RestartSec=10`, `KillSignal=SIGTERM`, `TimeoutStopSec=30`. `.env` юнит не читает: его разбирает сам бот (`Settings.from_env`), поэтому токен и прокси живут в одном месте.
-* `topbot-backup.timer` — ежедневно в 04:30 (`Persistent=true`), oneshot `topbot-backup.service` вызывает `tools/backup_db.py --db data/topbot.sqlite3 --out /data/backups/topdeck-bots --keep 5`: hot-backup через `sqlite3.Connection.backup` (работает на живой WAL-базе), `PRAGMA integrity_check` на копии, атомарная замена `.part` → `.sqlite3`, права `0600`, имена `topbot-YYYYmmdd-HHMMSS.sqlite3`, хранятся 5 последних (ротация трогает только файлы этого префикса).
-* Часовой бэкап — в процессе бота (`HourlyBackup`, `BACKUP_INTERVAL_S`; по умолчанию 3600 с, `0` выключает): снимок сразу при старте и далее по границе интервала, тот же hot-backup кладёт его в `data/topbot.sqlite3.hourly` рядом с основной БД — постоянное имя, `0600`, атомарная подмена `.part` → файл. Имя не меняется, поэтому внешний сервер забирает снимок по scp, не разбирая ротацию. Копировать `data/topbot.sqlite3*` напрямую нельзя: часть данных лежит в `-wal`, снимок из двух файлов несогласован.
+* `topdeck-bots.service` — `Type=simple`, `WorkingDirectory=%h/topdeck-bots`, `ExecStart=…/auctions/deploy/run_bots.sh`: обёртка запускает `auctions/topbot.sh` и `collection/collection.sh` параллельно, ждёт первого завершившегося (`wait -n`), по SIGTERM гасит оба; падение любого роняет юнит и systemd перезапускает обоих (`Restart=always`, `RestartSec=10`, `StartLimitIntervalSec=300`/`StartLimitBurst=5` — чтобы битый `.env` не крутил цикл вечно), `KillMode=mixed` (SIGTERM обёртке, SIGKILL всей группе), `TimeoutStopSec=40`. `.env` юнит не читает: его разбирает сам бот (`Settings.from_env`), поэтому токен и прокси живут в одном месте. `xray.service` подключается drop-in'ом (`topdeck-bots.service.d/xray.conf`).
+* `auction-backup.timer` — ежедневно в 04:30 (`Persistent=true`), oneshot `auction-backup.service` вызывает `tools/backup_db.py --db data/auction.sqlite3 --out /data/backups/topdeck-bots --keep 5`: hot-backup через `sqlite3.Connection.backup` (работает на живой WAL-базе), `PRAGMA integrity_check` на копии, атомарная замена `.part` → `.sqlite3`, права `0600`, имена `auction-YYYYmmdd-HHMMSS.sqlite3`, хранятся 5 последних (ротация трогает только файлы этого префикса).
+* Часовой бэкап — в процессе бота (`HourlyBackup`, `BACKUP_INTERVAL_S`; по умолчанию 3600 с, `0` выключает): снимок сразу при старте и далее по границе интервала, тот же hot-backup кладёт его в `data/auction.sqlite3.hourly` рядом с основной БД — постоянное имя, `0600`, атомарная подмена `.part` → файл. Имя не меняется, поэтому внешний сервер забирает снимок по scp, не разбирая ротацию. Копировать `data/auction.sqlite3*` напрямую нельзя: часть данных лежит в `-wal`, снимок из двух файлов несогласован.
 
 Проверки и восстановление:
 
 ```bash
-systemctl --user status topbot xray topbot-backup.timer
-journalctl --user -u topbot -f
+systemctl --user status topdeck-bots xray auction-backup.timer
+journalctl --user -u topdeck-bots -f
 curl -sS 127.0.0.1:8085/healthz                  # порт — WEB_PORT из .env
-systemctl --user start topbot-backup.service      # прогнать бэкап вручную
+systemctl --user start auction-backup.service     # прогнать бэкап вручную
 ls -la /data/backups/topdeck-bots/
-systemctl --user stop topbot.service              # восстановление — только при остановленном боте
-rm -f data/topbot.sqlite3-wal data/topbot.sqlite3-shm
-cp /data/backups/topdeck-bots/topbot-YYYYmmdd-HHMMSS.sqlite3 data/topbot.sqlite3
-systemctl --user start topbot.service
+systemctl --user stop topdeck-bots.service        # восстановление — только при остановленных ботах
+rm -f data/auction.sqlite3-wal data/auction.sqlite3-shm
+cp /data/backups/topdeck-bots/auction-YYYYmmdd-HHMMSS.sqlite3 data/auction.sqlite3
+systemctl --user start topdeck-bots.service
 ```
 
 Порт `/healthz` берётся из `.env` (`WEB_BIND`/`WEB_PORT`, по умолчанию `127.0.0.1:8080`); если на хосте 8080 уже занят (например, десятком других сервисов), поставьте свободный — на боевом сервере это `WEB_PORT=8085`.
@@ -206,7 +206,9 @@ SCRYFALL_BASE=https://api.scryfall.com
 SCRYFALL_ENABLED=1
 WEB_BIND=127.0.0.1
 WEB_PORT=8080
-DB_PATH=./data/topbot.sqlite3
+DB_PATH=./data/auction.sqlite3
+CARDS_API_URL=https://mtg.hardgrizz.art/api/bots   # карточный API (пусто = локальный режим)
+CARDS_API_TOKEN=...                                # CARDS_TOKEN с хоста с API
 ADMIN_TG_IDS=...
 USER_AGENT="topbot/0.1 (+contact)"   # кавычки обязательны: файл читается и как shell-source
 POLL_INTERVAL_S=60
@@ -220,9 +222,9 @@ BACKUP_INTERVAL_S=3600         # часовой снимок рядом с БД;
 
 1. Код: `git clone <repo> ~/topdeck-bots` (или rsync рабочей копии) — бот лежит в `~/topdeck-bots/auctions`, пути в юнитах (`%h/topdeck-bots/...`) уже рассчитаны на это.
 2. Окружение: `cd ~/topdeck-bots/auctions && python3 -m venv .venv && .venv/bin/pip install -e '.[bot,web]'` (Python 3.10+, см. §6).
-3. Секреты и данные, которых нет в git: `.env` (§7, `chmod 600`), бинарник Xray в `~/vendor/xray` + конфиг из подписки (`./deploy/vpn.sh render`), текущая БД (на старом хосте взять `data/topbot.sqlite3.hourly` и положить как `data/topbot.sqlite3`; `-wal`/`-shm` не переносить), по желанию — каталог `/data/backups/topdeck-bots`.
-4. Автозапуск: `./deploy/systemd/install.sh --now` — ставит `xray.service` (только если найден бинарник Xray), `topbot.service`, юниты суточного бэкапа (только при наличии `/data`), включает linger и сразу поднимает бота.
-5. Проверка: `systemctl --user is-active topbot`, `curl -sS 127.0.0.1:$WEB_PORT/healthz`, через час — `ls -la data/topbot.sqlite3.hourly` (§6).
+3. Секреты и данные, которых нет в git: `.env` (§7, `chmod 600`) — у аукцион-бота и у `collection/` свои, бинарник Xray в `~/vendor/xray` + конфиг из подписки (`./deploy/vpn.sh render`), текущая БД (на старом хосте взять `data/auction.sqlite3.hourly` и положить как `data/auction.sqlite3`; `-wal`/`-shm` не переносить), по желанию — каталог `/data/backups/topdeck-bots`.
+4. Автозапуск: `./deploy/systemd/install.sh --now` — ставит `xray.service` (только если найден бинарник Xray), `topdeck-bots.service` (оба бота одним юнитом), юниты суточного бэкапа аукционной БД (только при наличии `/data`), включает linger и сразу поднимает ботов.
+5. Проверка: `systemctl --user is-active topdeck-bots`, `curl -sS 127.0.0.1:$WEB_PORT/healthz`, через час — `ls -la data/auction.sqlite3.hourly` (§6).
 
 ## 9. Бэкап с боевого хоста на отдельный хост
 
@@ -235,7 +237,9 @@ BACKUP_INTERVAL_S=3600         # часовой снимок рядом с БД;
 REMOTE=<prod-host> DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_backup.sh   # вручную
 ```
 
-`pull_backup.sh` тянет только `data/topbot.sqlite3.hourly` (готовый консистентный снимок; сырые `topbot.sqlite3*` с `-wal` копировать нельзя), проверяет копию `PRAGMA integrity_check`, кладёт её атомарно под именем `topbot-YYYYmmdd-HHMMSS.sqlite3` с правами `600` и держит `KEEP` последних. scp повторяется до 5 раз — канал до боевого хоста нестабильный.
+`pull_backup.sh` тянет только `data/auction.sqlite3.hourly` (готовый консистентный снимок; сырые `auction.sqlite3*` с `-wal` копировать нельзя), проверяет копию `PRAGMA integrity_check`, кладёт её атомарно под именем `auction-YYYYmmdd-HHMMSS.sqlite3` с правами `600` и держит `KEEP` последних. scp повторяется до 5 раз — канал до боевого хоста нестабильный.
+
+Карточная БД (`api/data/cards.sqlite3`) бэкапится на самом хосте с API: `cards-backup.timer` каждый час в :10 запускает `cards-backup.service` (`auctions/tools/backup_db.py --db api/data/cards.sqlite3 --out /data/backups/topdeck-bots/api --keep 48`), ставится `api/deploy/install.sh` при наличии `/data`.
 
 ## 10. Карточный API на отдельном хосте (`mtg.hardgrizz.art`)
 
@@ -246,15 +250,23 @@ REMOTE=<prod-host> DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_
 место под кэш артов. Боты ходят туда по HTTP.
 
 ```
-bot (боевой хост) ──https──► mtg.hardgrizz.art ──Apache──► 127.0.0.1:8090 (cardsapi)
+bot (боевой хост) ──https──► mtg.hardgrizz.art/api/bots ──Apache──► 127.0.0.1:8090 (cardsapi)
                                                              │
                                    карточная SQLite ◄────────┤
                                    движок cards/ (скан) ◄────┤
                                    Scryfall (имена, печати) ◄┘
 ```
 
+Карточная БД живёт **только здесь** (`api/data/cards.sqlite3`): на боевом хосте
+её нет, там остаётся `auction.sqlite3` (лоты, уведомления, цены) с зеркалом
+карточных таблиц. Часовые копии — `cards-backup.timer` в
+`/data/backups/topdeck-bots/api/`.
+
 * Код и все команды — [`api/README.md`](../../api/README.md). Публикация:
   `api/deploy/install.sh` (юнит `mtgapi.service`, vhost `mtg.conf`), нужен sudo.
+  Сервис отвечает под `/api`, для обоих TG-ботов — под `/api/bots` (тот же
+  процесс и токен; префикс срезается vhost'ом и обёрткой `MountPrefix` в
+  `cardsapi/app.py`, поэтому и `/api/…`, и `/api/bots/…` работают).
 * DNS: запись `A mtg` в зоне `hardgrizz.art` через Cloudflare API (dns-only,
   как остальные записи зоны; токен с Zone.DNS:Edit лежит на хосте с API).
 * TLS: существующий wildcard-сертификат `*.hardgrizz.art` (cert-name

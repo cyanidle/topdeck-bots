@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hot backup of the topbot SQLite database with a copy rotation.
+"""Hot backup of a bot SQLite database with a copy rotation.
 
 Usage:
-  python tools/backup_db.py --db data/topbot.sqlite3 --out /data/backups/topdeck-bots --keep 5
+  python tools/backup_db.py --db api/data/cards.sqlite3 --out /data/backups/topdeck-bots/api --keep 48
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ def run_backup(db_path: Path, out_dir: Path, keep: int, stamp: float | None = No
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Hot backup of the topbot SQLite database")
-    parser.add_argument("--db", default="data/topbot.sqlite3", type=Path)
+    parser = argparse.ArgumentParser(description="Hot backup of a bot SQLite database")
+    parser.add_argument("--db", default="data/auction.sqlite3", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--keep", default=5, type=int, help="number of backups to keep, newest first")
     args = parser.parse_args(argv)

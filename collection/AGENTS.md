@@ -5,7 +5,7 @@
 * Бот локально: `./collection.sh` — venv по умолчанию берётся из
   `../auctions/.venv` (aiogram/aiohttp уже там), переопределяется `COLLECTION_VENV`.
   Рассчитан на супервизор: логи в stdout/stderr.
-* `CARDS_API_URL` — адрес карточного API (`https://mtg.hardgrizz.art`) + `CARDS_API_TOKEN`.
+* `CARDS_API_URL` — адрес карточного API (`https://mtg.hardgrizz.art/api/bots`) + `CARDS_API_TOKEN`.
   С этими переменными все карточные данные и распознавание живут в API: своей БД у
   бота нет, движок `cards/` на этой машине не нужен. Пустой URL — локальный режим
   для разработки (`CARDS_DB_PATH`, локальный движок).

@@ -1,0 +1,19 @@
+[Unit]
+Description=Оба TG-бота topdeck-bots (topbot + collectbot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/topdeck-bots
+ExecStart=%h/topdeck-bots/auctions/deploy/run_bots.sh
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

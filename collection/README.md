@@ -64,7 +64,7 @@ Telegram-бот: пользователь присылает карты — фо
 печати Scryfall, трейд-таблицы и распознавание медиа. Бот ходит туда по HTTP:
 
 ```bash
-CARDS_API_URL=https://mtg.hardgrizz.art
+CARDS_API_URL=https://mtg.hardgrizz.art/api/bots
 CARDS_API_TOKEN=<CARDS_TOKEN из api/.env>
 ```
 

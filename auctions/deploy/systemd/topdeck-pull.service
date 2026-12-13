@@ -1,5 +1,5 @@
 [Unit]
-Description=Снимок БД topbot с боевого хоста (scp + integrity_check)
+Description=Снимок аукционной БД с боевого хоста (scp + integrity_check)
 
 [Service]
 Type=oneshot
