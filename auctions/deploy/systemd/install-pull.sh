@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ставит на этот (бэкап) хост таймер выгрузки часового снимка БД с боевого хоста.
-#   ./deploy/systemd/install-pull.sh root@147.45.45.218 [--now]
+#   ./deploy/systemd/install-pull.sh root@everywherehome.ru [--now]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

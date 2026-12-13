@@ -229,10 +229,10 @@ BACKUP_INTERVAL_S=3600         # часовой снимок рядом с БД;
 Боевой хост публикует снимок сам (§6), забирает его бэкап-хост:
 
 ```bash
-./deploy/systemd/install-pull.sh root@147.45.45.218 --now
-#   ~/.config/topdeck-pull.env: REMOTE=root@147.45.45.218
+./deploy/systemd/install-pull.sh root@everywherehome.ru --now
+#   ~/.config/topdeck-pull.env: REMOTE=root@everywherehome.ru
 #   таймер topdeck-pull.timer: каждый час в :05 → deploy/pull_backup.sh
-REMOTE=root@147.45.45.218 DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_backup.sh   # вручную
+REMOTE=root@everywherehome.ru DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_backup.sh   # вручную
 ```
 
 `pull_backup.sh` тянет только `data/topbot.sqlite3.hourly` (готовый консистентный снимок; сырые `topbot.sqlite3*` с `-wal` копировать нельзя), проверяет копию `PRAGMA integrity_check`, кладёт её атомарно под именем `topbot-YYYYmmdd-HHMMSS.sqlite3` с правами `600` и держит `KEEP` последних. scp повторяется до 5 раз — канал до боевого хоста нестабильный.

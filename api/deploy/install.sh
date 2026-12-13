@@ -42,7 +42,7 @@ curl -fsS "http://127.0.0.1:${port}/healthz" && echo
 
 cat <<'TEXT'
 
-Готово. Дальше на VPS-ботах (147.45.45.218) в их .env:
+Готово. Дальше на VPS-ботах (everywherehome.ru) в их .env:
 
   CARDS_API_URL=https://mtg.hardgrizz.art
   CARDS_API_TOKEN=<значение CARDS_TOKEN из api/.env>
