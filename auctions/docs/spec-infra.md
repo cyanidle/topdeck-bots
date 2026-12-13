@@ -229,37 +229,37 @@ BACKUP_INTERVAL_S=3600         # часовой снимок рядом с БД;
 Боевой хост публикует снимок сам (§6), забирает его бэкап-хост:
 
 ```bash
-./deploy/systemd/install-pull.sh root@everywherehome.ru --now
-#   ~/.config/topdeck-pull.env: REMOTE=root@everywherehome.ru
+./deploy/systemd/install-pull.sh <prod-host> --now
+#   ~/.config/topdeck-pull.env: REMOTE=<prod-host>
 #   таймер topdeck-pull.timer: каждый час в :05 → deploy/pull_backup.sh
-REMOTE=root@everywherehome.ru DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_backup.sh   # вручную
+REMOTE=<prod-host> DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deploy/pull_backup.sh   # вручную
 ```
 
 `pull_backup.sh` тянет только `data/topbot.sqlite3.hourly` (готовый консистентный снимок; сырые `topbot.sqlite3*` с `-wal` копировать нельзя), проверяет копию `PRAGMA integrity_check`, кладёт её атомарно под именем `topbot-YYYYmmdd-HHMMSS.sqlite3` с правами `600` и держит `KEEP` последних. scp повторяется до 5 раз — канал до боевого хоста нестабильный.
 
-## 10. Карточный API на домашнем сервере (`mtg.hardgrizz.art`)
+## 10. Карточный API на отдельном хосте (`mtg.hardgrizz.art`)
 
 Карточные данные (каталог, печати Scryfall, коллекция/продажа/вишлист, матчи
-трейд-бота, пользователи) и распознавание медиа живут **не на VPS**, а на
-домашнем сервере `ssh Server` (192.168.1.136, публичный 213.149.23.157): там
-Apache с остальными сайтами, CPU для движка `cards/` и место под кэш артов.
-VPS-боты ходят туда по HTTP.
+трейд-бота, пользователи) и распознавание медиа живут **не на боевом хосте с
+ботами**, а на отдельном домашнем сервере (адрес и ssh-алиас — вне репо, в
+`~/.ssh/config`): там Apache с остальными сайтами, CPU для движка `cards/` и
+место под кэш артов. Боты ходят туда по HTTP.
 
 ```
-bot (VPS) ──https──► mtg.hardgrizz.art ──Apache──► 127.0.0.1:8090 (cardsapi)
-                                                        │
-                              карточная SQLite ◄────────┤
-                              движок cards/ (скан) ◄────┤
-                              Scryfall (имена, печати) ◄┘
+bot (боевой хост) ──https──► mtg.hardgrizz.art ──Apache──► 127.0.0.1:8090 (cardsapi)
+                                                             │
+                                   карточная SQLite ◄────────┤
+                                   движок cards/ (скан) ◄────┤
+                                   Scryfall (имена, печати) ◄┘
 ```
 
 * Код и все команды — [`api/README.md`](../../api/README.md). Публикация:
   `api/deploy/install.sh` (юнит `mtgapi.service`, vhost `mtg.conf`), нужен sudo.
 * DNS: запись `A mtg` в зоне `hardgrizz.art` через Cloudflare API (dns-only,
-  как остальные записи зоны; токен `dns_cloudflare_api_token` с Zone.DNS:Edit).
+  как остальные записи зоны; токен с Zone.DNS:Edit лежит на хосте с API).
 * TLS: существующий wildcard-сертификат `*.hardgrizz.art` (cert-name
   `hardgrizz.art`, продлевает общий `certbot-renew.timer`), новый не выпускаем.
-* Порт `8090` — свободный на Server (8080/8081 — deno-сайты, 5000 — translate).
+* Порт `8090` — свободный на этом хосте (8080/8081 — deno-сайты, 5000 — translate).
 * Разделение данных: `api/tools/split_db.py` режет общую БД ботов на
   `api/data/cards.sqlite3` и `auction.sqlite3` (лоты/уведомления/цены + зеркало
   карточных таблиц).

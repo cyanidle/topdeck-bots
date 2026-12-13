@@ -2,10 +2,11 @@
 
 Отдельный сервис (FastAPI) с карточной БД: каталог карт, печати Scryfall,
 коллекция/продажа/вишлист, матчи трейд-бота, пользователи и распознавание
-медиа движком [`cards/`](../cards/). Оба бота ходят сюда по HTTP; на VPS не
-остаётся карточных данных и не тратится CPU на распознавание видео.
+медиа движком [`cards/`](../cards/). Оба бота ходят сюда по HTTP; на боевом
+хосте с ботами не остаётся карточных данных и не тратится CPU на распознавание
+видео.
 
-Публикуется на домашнем сервере (Server, 192.168.1.136) как
+Публикуется на отдельном домашнем сервере (адрес и ssh-алиас — вне репо) как
 **https://mtg.hardgrizz.art** через Apache (reverse proxy на `127.0.0.1:8090`);
 DNS — запись `A mtg` в зоне `hardgrizz.art` (Cloudflare, dns-only), TLS —
 существующий wildcard `*.hardgrizz.art`.
@@ -67,10 +68,10 @@ cmake -S ../cards -B ../cards/build -DCMAKE_BUILD_TYPE=Release && cmake --build 
 
 Без движка эндпоинт отвечает 503, остальное работает.
 
-## Деплой на Server
+## Деплой
 
 ```bash
-ssh Server
+ssh <api-host>
 cd ~/topdeck-bots && git pull --ff-only
 cd api && ./deploy/install.sh          # юнит mtgapi.service + vhost (sudo) + проверка
 ```
@@ -105,7 +106,7 @@ cd api
 `watchlist`, `users`), чтобы матчинг и уведомления работали сразу. Ревизии
 синка проставляются так, что первый `sync` бота ничего не инвалидирует.
 
-Дальше на VPS-ботах в `.env`: `CARDS_API_URL=https://mtg.hardgrizz.art` и
+Дальше на ботах в `.env`: `CARDS_API_URL` (публичный адрес API) и
 `CARDS_API_TOKEN` (значение `CARDS_TOKEN` из `api/.env`), у аукцион-бота
 `DB_PATH` указывает на разделённую `auction.sqlite3`.
 

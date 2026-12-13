@@ -2,10 +2,10 @@
 
 ## Что это
 
-Карточный API (`cardsapi`, FastAPI) на домашнем сервере Server (192.168.1.136):
-карточная БД, Scryfall-резолв печатей, коллекция/продажа/вишлист, матчи
-трейд-бота, пользователи и распознавание медиа. Публикуется как
-`https://mtg.hardgrizz.art` (Apache reverse proxy на `127.0.0.1:8090`).
+Карточный API (`cardsapi`, FastAPI) на отдельном домашнем сервере (адрес — вне
+репо, в `~/.ssh/config`): карточная БД, Scryfall-резолв печатей,
+коллекция/продажа/вишлист, матчи трейд-бота, пользователи и распознавание медиа.
+Публикуется как `https://mtg.hardgrizz.art` (Apache reverse proxy на `127.0.0.1:8090`).
 
 ## Запуск и проверки
 
@@ -34,7 +34,7 @@
 
 ## Деплой
 
-* `deploy/install.sh` на Server: юнит `mtgapi.service` + vhost Apache (нужен sudo).
+* `deploy/install.sh` на хосте с API: юнит `mtgapi.service` + vhost Apache (нужен sudo).
 * DNS `mtg.hardgrizz.art` — Cloudflare API (зона `hardgrizz.art`, dns-only);
   сертификат — существующий wildcard `*.hardgrizz.art`, новый не выпускаем.
 * Переезд данных — `tools/split_db.py` (одна карточная БД из общей БД ботов).

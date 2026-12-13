@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Установка карточного API на Server (192.168.1.136): юнит systemd + vhost Apache.
+# Установка карточного API на хосте с API: юнит systemd + vhost Apache.
 # Запускать на сервере из ~/topdeck-bots/api. Для Apache нужен sudo.
 set -euo pipefail
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,7 +42,7 @@ curl -fsS "http://127.0.0.1:${port}/healthz" && echo
 
 cat <<'TEXT'
 
-Готово. Дальше на VPS-ботах (everywherehome.ru) в их .env:
+Готово. Дальше на ботах в их .env:
 
   CARDS_API_URL=https://mtg.hardgrizz.art
   CARDS_API_TOKEN=<значение CARDS_TOKEN из api/.env>
