@@ -205,7 +205,7 @@ SCRYFALL_ENABLED=1
 WEB_BIND=127.0.0.1
 WEB_PORT=8080
 DB_PATH=./data/auction.sqlite3
-CARDS_API_URL=https://mtg.hardgrizz.art/api/bots   # карточный API (пусто = локальный режим)
+CARDS_API_URL=https://mtg.hardgrizz.art/api   # карточный API (пусто = локальный режим)
 CARDS_API_TOKEN=...                                # CARDS_TOKEN с хоста с API
 ADMIN_TG_IDS=...
 USER_AGENT="topbot/0.1 (+contact)"   # кавычки обязательны: файл читается и как shell-source
@@ -243,7 +243,7 @@ BACKUP_INTERVAL_S=3600         # часовой снимок рядом с БД;
 место под кэш артов. Боты ходят туда по HTTP.
 
 ```
-bot (боевой хост) ──https──► mtg.hardgrizz.art/api/bots ──Apache──► 127.0.0.1:8090 (cardsapi)
+bot (боевой хост) ──https──► mtg.hardgrizz.art/api ──Apache──► 127.0.0.1:8090 (cardsapi)
                                                              │
                                    карточная SQLite ◄────────┤
                                    движок cards/ (скан) ◄────┤
@@ -257,9 +257,9 @@ bot (боевой хост) ──https──► mtg.hardgrizz.art/api/bots ─�
 
 * Код и все команды — [`api/README.md`](../../api/README.md). Публикация:
   `api/deploy/install.sh` (юнит `mtgapi.service`, vhost `mtg.conf`), нужен sudo.
-  Сервис отвечает под `/api`, для обоих TG-ботов — под `/api/bots` (тот же
-  процесс и токен; префикс срезается vhost'ом и обёрткой `MountPrefix` в
-  `cardsapi/app.py`, поэтому и `/api/…`, и `/api/bots/…` работают).
+  Сервис отвечает под `/api` — один префикс и один токен для всех доверенных
+  клиентов (оба TG-бота на боевом хосте, позже сайт коллекции на этом же сервере);
+  префикс срезается vhost'ом и обёрткой `MountPrefix` в `cardsapi/app.py`.
 * DNS: запись `A mtg` в зоне `hardgrizz.art` через Cloudflare API (dns-only,
   как остальные записи зоны; токен с Zone.DNS:Edit лежит на хосте с API).
 * TLS: существующий wildcard-сертификат `*.hardgrizz.art` (cert-name

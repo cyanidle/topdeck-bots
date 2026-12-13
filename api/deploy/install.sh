@@ -53,7 +53,7 @@ cat <<'TEXT'
 
 Готово. Дальше на ботах в их .env:
 
-  CARDS_API_URL=https://mtg.hardgrizz.art/api/bots
+  CARDS_API_URL=https://mtg.hardgrizz.art/api
   CARDS_API_TOKEN=<значение CARDS_TOKEN из api/.env>
 
 Сам API опубликован под https://mtg.hardgrizz.art/api (корень домена закрыт).

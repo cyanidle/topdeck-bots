@@ -7,8 +7,9 @@
 видео.
 
 Публикуется на отдельном домашнем сервере (адрес и ssh-алиас — вне репо) как
-**https://mtg.hardgrizz.art/api**, для TG-ботов — **https://mtg.hardgrizz.art/api/bots**
-(тот же процесс и токен) через Apache (reverse proxy на `127.0.0.1:8090`);
+**https://mtg.hardgrizz.art/api** — один префикс и один токен для всех доверенных
+клиентов (оба TG-бота, позже сайт коллекции на этом же сервере) через Apache
+(reverse proxy на `127.0.0.1:8090`);
 DNS — запись `A mtg` в зоне `hardgrizz.art` (Cloudflare, dns-only), TLS —
 существующий wildcard `*.hardgrizz.art`.
 
@@ -93,14 +94,13 @@ OCR движка берёт `eng.traineddata` из системного tessdata
 systemctl --user is-active mtgapi.service
 curl -sS http://127.0.0.1:8090/healthz
 curl -sS https://mtg.hardgrizz.art/api/healthz
-curl -sS https://mtg.hardgrizz.art/api/bots/healthz          # путь, которым ходят боты
 journalctl --user -u mtgapi -n 50 --no-pager
 ```
 
-Префикс срезается в двух местах, и это не конфликтует: vhost проксирует
-`/api/bots/` и `/api/` на корень приложения (сам префикс до него не доходит), а
-обёртка `MountPrefix` в `cardsapi/app.py` срезает те же префиксы, если запрос
-пришёл целиком — поэтому эндпоинты доступны даже с ещё не обновлённым vhost.
+Префикс срезается в двух местах, и это не конфликтует: vhost проксирует `/api/`
+на корень приложения (сам префикс до него не доходит), а обёртка `MountPrefix` в
+`cardsapi/app.py` срезает `/api` и для запросов, пришедших целиком — поэтому
+эндпоинты доступны даже с ещё не обновлённым vhost.
 
 ## Переезд данных с общей БД ботов
 
@@ -119,7 +119,7 @@ cd api
 `watchlist`, `users`), чтобы матчинг и уведомления работали сразу. Ревизии
 синка проставляются так, что первый `sync` бота ничего не инвалидирует.
 
-Дальше на ботах в `.env`: `CARDS_API_URL=https://mtg.hardgrizz.art/api/bots` и
+Дальше на ботах в `.env`: `CARDS_API_URL=https://mtg.hardgrizz.art/api` и
 `CARDS_API_TOKEN` (значение `CARDS_TOKEN` из `api/.env`), у аукцион-бота
 `DB_PATH` указывает на разделённую `auction.sqlite3`. Оба бота на боевом хосте
 поднимает один user-юнит `topdeck-bots.service`
