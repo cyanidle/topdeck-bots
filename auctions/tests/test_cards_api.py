@@ -6,6 +6,7 @@ import unittest
 from topbot.cards_api import CardsApi, LocalCardsApi
 from topbot.catalog import CardCatalog
 from topbot.db import Database
+from topbot.models import Card
 
 from cardsapi.client import local_client
 
@@ -41,6 +42,20 @@ class RemoteCardsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lightning bolt", self.db.card_name_index())
         self.assertEqual(self.db.set_index().codes, frozenset({"2ed"}))
         self.assertGreater(self.db.card_name_index() and self.db.meta_int("cards_sync_catalog_rev"), 0)
+
+    async def test_sync_refuses_to_wipe_a_non_empty_watchlist_on_first_pairing(self):
+        api_db = self.client.db
+        api_db.ensure_user(42, "tester")
+        card_id = api_db.upsert_card("Tarmogoyf", "tarmogoyf")
+        self.db.ensure_user(42, "tester")
+        self.db.mirror_card(Card(name_en="Tarmogoyf", id=card_id))
+        self.db.mirror_watchlist_add(42, card_id)
+        with self.assertRaises(RuntimeError):
+            await self.api.sync()
+        self.assertEqual([item.card_id for item in self.db.watchlist(42)], [card_id])
+        api_db.add_to_watchlist(42, card_id)
+        self.assertFalse(await self.api.sync())
+        self.assertEqual([item.card_id for item in self.db.watchlist(42)], [card_id])
 
     async def test_watchlist_change_invalidates_lot_matches(self):
         card_id = self._seed_wish()

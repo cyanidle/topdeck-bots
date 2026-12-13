@@ -94,6 +94,10 @@ class CardsApi:
     async def sync(self) -> bool:
         since = self.db.meta_int(CARDS_SYNC_REV_KEY) or None
         core = await self.client.sync_core(since)
+        if since is None and self.db.watchlist_signature() and not core.get("watchlist"):
+            raise RuntimeError(
+                "cards api returned an empty watchlist while the local one is not: "
+                "split the shared db with api/tools/split_db.py or check CARDS_API_URL")
         watchlist_changed = False
         if core.get("changed"):
             watchlist_changed = self.db.mirror_core(core["cards"], core["watchlist"], core["users"])
