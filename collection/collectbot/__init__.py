@@ -1,8 +1,9 @@
 """Telegram-бот коллекций MTG: медиа на входе, CRUD коллекции на выходе.
 
-Переиспользует `topbot` из `auctions/` (БД, Scryfall-клиент, конфиг, логи) и
-ctypes-биндинг движка распознавания из `cards/python/cardscan`; оба соседних
-пути добавляются в `sys.path` здесь, чтобы бот и тесты запускались из любого cwd.
+Данные карт и распознавание живут в отдельном сервисе `api/` (пакет
+`cardsapi`); бот работает с ним по HTTP (`CARDS_API_URL`) или, если адрес не
+задан, с локальной карточной БД через тот же интерфейс. Соседние пакеты
+добавляются в `sys.path` здесь, чтобы бот и тесты запускались из любого cwd.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AUCTIONS_PYTHON = REPO_ROOT / "auctions"
 CARDS_PYTHON = REPO_ROOT / "cards" / "python"
+API_PYTHON = REPO_ROOT / "api"
 
 
 def _ensure_importable(name: str, path: Path) -> None:
@@ -23,3 +25,4 @@ def _ensure_importable(name: str, path: Path) -> None:
 
 _ensure_importable("topbot", AUCTIONS_PYTHON)
 _ensure_importable("cardscan", CARDS_PYTHON)
+_ensure_importable("cardsapi", API_PYTHON)

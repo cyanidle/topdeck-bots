@@ -236,3 +236,33 @@ REMOTE=root@147.45.45.218 DEST=/data/backups/topdeck-bots/remote KEEP=48 ./deplo
 ```
 
 `pull_backup.sh` тянет только `data/topbot.sqlite3.hourly` (готовый консистентный снимок; сырые `topbot.sqlite3*` с `-wal` копировать нельзя), проверяет копию `PRAGMA integrity_check`, кладёт её атомарно под именем `topbot-YYYYmmdd-HHMMSS.sqlite3` с правами `600` и держит `KEEP` последних. scp повторяется до 5 раз — канал до боевого хоста нестабильный.
+
+## 10. Карточный API на домашнем сервере (`mtg.hardgrizz.art`)
+
+Карточные данные (каталог, печати Scryfall, коллекция/продажа/вишлист, матчи
+трейд-бота, пользователи) и распознавание медиа живут **не на VPS**, а на
+домашнем сервере `ssh Server` (192.168.1.136, публичный 213.149.23.157): там
+Apache с остальными сайтами, CPU для движка `cards/` и место под кэш артов.
+VPS-боты ходят туда по HTTP.
+
+```
+bot (VPS) ──https──► mtg.hardgrizz.art ──Apache──► 127.0.0.1:8090 (cardsapi)
+                                                        │
+                              карточная SQLite ◄────────┤
+                              движок cards/ (скан) ◄────┤
+                              Scryfall (имена, печати) ◄┘
+```
+
+* Код и все команды — [`api/README.md`](../../api/README.md). Публикация:
+  `api/deploy/install.sh` (юнит `mtgapi.service`, vhost `mtg.conf`), нужен sudo.
+* DNS: запись `A mtg` в зоне `hardgrizz.art` через Cloudflare API (dns-only,
+  как остальные записи зоны; токен `dns_cloudflare_api_token` с Zone.DNS:Edit).
+* TLS: существующий wildcard-сертификат `*.hardgrizz.art` (cert-name
+  `hardgrizz.art`, продлевает общий `certbot-renew.timer`), новый не выпускаем.
+* Порт `8090` — свободный на Server (8080/8081 — deno-сайты, 5000 — translate).
+* Разделение данных: `api/tools/split_db.py` режет общую БД ботов на
+  `api/data/cards.sqlite3` и `auction.sqlite3` (лоты/уведомления/цены + зеркало
+  карточных таблиц).
+* Если API недоступен, аукцион-бот работает по последнему зеркалу (каталог,
+  вишлист, матчинг, уведомления — локальные), но новые хотелки и настройки не
+  сохраняются, а коллекция/трейд-бот отвечают ошибкой.

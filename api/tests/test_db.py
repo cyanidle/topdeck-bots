@@ -5,7 +5,7 @@ import unittest
 
 from topbot.models import Card
 
-from collectbot.db import CollectDatabase, normalize_identity, normalize_number
+from cardsapi.db import CardsDatabase, normalize_identity, normalize_number
 
 
 class NormalizeTest(unittest.TestCase):
@@ -30,7 +30,7 @@ class NormalizeTest(unittest.TestCase):
 
 class CollectionCrudTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
+        self.db = CardsDatabase(":memory:")
         self.db.ensure_user(7, "tester", "Test")
 
     def tearDown(self):
@@ -75,9 +75,47 @@ class CollectionCrudTest(unittest.TestCase):
         self.assertEqual(self.db.collection_total(7), 4)
 
 
+class UserRevTest(unittest.TestCase):
+    def setUp(self):
+        self.db = CardsDatabase(":memory:")
+        self.db.ensure_user(1, "tester")
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_last_seen_does_not_bump_rev(self):
+        rev = self.db.rev()
+        self.db.ensure_user(1, "tester")
+        self.db.ensure_user(1)
+        self.assertEqual(self.db.rev(), rev)
+
+    def test_username_change_bumps_rev(self):
+        rev = self.db.rev()
+        self.db.ensure_user(1, "renamed")
+        self.assertGreater(self.db.rev(), rev)
+
+    def test_settings_change_bumps_rev(self):
+        rev = self.db.rev()
+        self.db.update_windows(1, (86400,))
+        self.assertGreater(self.db.rev(), rev)
+
+
+class RelayExpiryTest(unittest.TestCase):
+    def test_relay_expires(self):
+        db = CardsDatabase(":memory:")
+        try:
+            db.ensure_user(10, "seller")
+            db.ensure_user(20, "buyer")
+            db.set_relay(20, 10)
+            self.assertEqual(db.relay_target(20), 10)
+            self.assertIsNone(db.relay_target(20, now=10**12))
+        finally:
+            db.close()
+
+
 class PrintsCacheTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
+        self.db = CardsDatabase(":memory:")
 
     def tearDown(self):
         self.db.close()
@@ -98,9 +136,8 @@ class PrintsCacheTest(unittest.TestCase):
         self.assertTrue(self.db.print_lookup_fresh("XXX", "1"))
         self.assertIsNone(self.db.cached_print("XXX", "1"))
         old = int(time.time()) - 8 * 86400
-        self.db.conn.execute(
-            "UPDATE prints_cache SET resolved_at=? WHERE set_code=? AND number=?",
-            (old, "XXX", "1"))
+        self.db.conn.execute("UPDATE prints_cache SET resolved_at=? WHERE set_code=? AND number=?",
+                             (old, "XXX", "1"))
         self.assertFalse(self.db.print_lookup_fresh("XXX", "1"))
 
     def test_positive_never_expires(self):

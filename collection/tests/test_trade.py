@@ -5,9 +5,10 @@ import unittest
 from topbot.matching import normalize
 from topbot.models import Card
 
-from collectbot.db import CollectDatabase
 from collectbot.matches import (dm_link, dm_text, ignore_button_text, match_text, sale_label)
 from collectbot.models import MatchGroup, MatchedCard, SaleCard
+
+from .support import make_cards
 
 
 def sale(entry_id: int, code: str, number: str, name: str, count: int = 1) -> SaleCard:
@@ -18,7 +19,7 @@ def sale(entry_id: int, code: str, number: str, name: str, count: int = 1) -> Sa
 
 class SaleCrudTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
+        self.cards, self.db = make_cards()
         self.db.ensure_user(7, "seller", "Seller")
         self.db.ensure_user(8, "other", "Other")
 
@@ -48,15 +49,17 @@ class SaleCrudTest(unittest.TestCase):
         self.assertEqual([entry.identity for entry in self.db.list_sale(7)],
                          ["DDS:51", "DDS:205", "WAR:149"])
 
-    def test_fill_names(self):
+    def test_name_norm_kept_on_repeated_add(self):
         self.db.add_sale(7, "TMT", "67")
-        self.db.fill_sale_names(7, {("TMT", "67"): Card(name_en="Ninja Teen")})
-        self.assertEqual(self.db.sale_by_key(7, "TMT", "67").name_norm, "ninja teen")
+        self.db.add_sale(7, "TMT", "67", count=2, name_norm="ninja teen")
+        entry = self.db.sale_by_key(7, "TMT", "67")
+        self.assertEqual(entry.name_norm, "ninja teen")
+        self.assertEqual(entry.count, 3)
 
 
 class MatchTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
+        self.cards, self.db = make_cards()
         self.db.ensure_user(10, "seller", "Seller")
         self.db.ensure_user(20, "buyer", "Buyer")
         self.db.add_sale(10, "2ED", "161", name_norm=normalize("Lightning Bolt"),
@@ -110,10 +113,6 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(self.db.relay_target(20), 10)
         self.db.clear_relay(20)
         self.assertIsNone(self.db.relay_target(20))
-
-    def test_relay_expires(self):
-        self.db.set_relay(20, 10)
-        self.assertIsNone(self.db.relay_target(20, now=10**12))
 
 
 class RenderTest(unittest.TestCase):

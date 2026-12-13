@@ -692,7 +692,7 @@ class MuteCommandTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_settings_show_pause(self):
         self.db.update_mute(42, int(time.time()) + 3600)
-        text, _ = self.bot._settings_view(42)
+        text, _ = await self.bot._settings_view(42)
         self.assertIn("на паузе до", text)
 
 

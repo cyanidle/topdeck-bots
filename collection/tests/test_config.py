@@ -10,13 +10,15 @@ class SettingsFromEnvTest(unittest.TestCase):
         settings = Settings.from_env(env_file="/nonexistent/.env", environ={})
         self.assertEqual(settings.scan_stride, 2)
         self.assertEqual(settings.media_max_mb, 20)
-        self.assertTrue(settings.phash_index_path.endswith(
-            "cards/data/scryfall/phash.tsv"))
+        self.assertFalse(settings.remote)
+        self.assertTrue(settings.cards_db_path.endswith("api/data/cards.sqlite3"))
 
-    def test_phash_index_override(self):
+    def test_api_url_switches_to_remote(self):
         settings = Settings.from_env(env_file="/nonexistent/.env",
-                                     environ={"PHASH_INDEX_PATH": "/tmp/other.tsv"})
-        self.assertEqual(settings.phash_index_path, "/tmp/other.tsv")
+                                     environ={"CARDS_API_URL": "https://mtg.example",
+                                              "CARDS_API_TOKEN": "secret"})
+        self.assertTrue(settings.remote)
+        self.assertEqual(settings.source(), "https://mtg.example")
 
     def test_scan_stride_override(self):
         settings = Settings.from_env(env_file="/nonexistent/.env", environ={"SCAN_STRIDE": "1"})
@@ -28,7 +30,9 @@ class SettingsFromEnvTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings.from_env(env_file="/nonexistent/.env", environ={"SCAN_STRIDE": "0"})
 
-    def test_token_is_redacted(self):
+    def test_secrets_are_redacted(self):
         settings = Settings.from_env(env_file="/nonexistent/.env",
-                                     environ={"BOT_TOKEN": "secret"})
-        self.assertEqual(settings.redacted()["bot_token"], "***")
+                                     environ={"BOT_TOKEN": "secret", "CARDS_API_TOKEN": "api"})
+        shown = settings.redacted()
+        self.assertEqual(shown["bot_token"], "***")
+        self.assertEqual(shown["cards_api_token"], "***")

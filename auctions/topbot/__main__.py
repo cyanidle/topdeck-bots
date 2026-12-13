@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .backup import HourlyBackup
 from .bot import TelegramSender, build_notifier, create_bot, create_dispatcher, setup_bot_ui
+from .cards_api import build_cards_api
 from .catalog import CardCatalog
 from .logs import setup_logging
 from .clients.scryfall import ScryfallClient
@@ -26,9 +27,12 @@ async def main() -> None:
     log = logging.getLogger("topbot")
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is empty: fill .env")
+    if settings.cards_api_url and not settings.cards_api_token:
+        raise SystemExit("CARDS_API_TOKEN is empty: fill .env")
     log.info("starting topbot", extra={
         "db": settings.db_path,
         "web": f"{settings.web_bind}:{settings.web_port}",
+        "cards": settings.cards_api_url or "local",
         "poll_interval_s": settings.poll_interval_s,
         "telegram_proxy": settings.telegram_proxy or "direct",
         "scryfall_proxy": settings.scryfall_proxy or "direct",
@@ -40,13 +44,18 @@ async def main() -> None:
     session = make_session()
     topdeck = TopdeckClient(session, base=settings.topdeck_base, user_agent=settings.user_agent,
                             throttle_s=settings.throttle_s)
-    scryfall = ScryfallClient(session, base=settings.scryfall_base, user_agent=settings.user_agent,
-                              proxy=settings.scryfall_proxy)
+    scryfall = None
+    catalog = None
+    if not settings.cards_api_url:
+        scryfall = (ScryfallClient(session, base=settings.scryfall_base, user_agent=settings.user_agent,
+                                   proxy=settings.scryfall_proxy)
+                    if settings.scryfall_enabled else None)
+        catalog = CardCatalog(db, scryfall)
+    cards = build_cards_api(settings, db, session, scryfall, catalog)
 
     bot = create_bot(settings)
     await setup_bot_ui(bot)
-    catalog = CardCatalog(db, scryfall)
-    dispatcher = create_dispatcher(settings, db, topdeck, scryfall, catalog)
+    dispatcher = create_dispatcher(settings, db, topdeck, scryfall, catalog, cards)
     notifier = build_notifier(db, bot)
     poller = AuctionPoller(db, topdeck)
     scheduler = WindowScheduler(db, notifier)
@@ -56,8 +65,11 @@ async def main() -> None:
 
     tasks = [asyncio.create_task(_poll_loop(settings, poller, alerter), name="poller"),
              asyncio.create_task(scheduler.run(), name="windows"),
-             asyncio.create_task(_prices_loop(settings, prices), name="prices"),
-             asyncio.create_task(_catalog_sync(catalog), name="catalog")]
+             asyncio.create_task(_prices_loop(settings, prices), name="prices")]
+    if cards.remote:
+        tasks.append(asyncio.create_task(_cards_sync_loop(settings, cards), name="cards-sync"))
+    else:
+        tasks.append(asyncio.create_task(_catalog_sync(catalog), name="catalog"))
     if settings.backup_interval_s > 0:
         backup = HourlyBackup(Path(settings.db_path), settings.backup_interval_s)
         tasks.append(asyncio.create_task(backup.run(), name="backup"))
@@ -76,6 +88,7 @@ async def main() -> None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         await bot.session.close()
+        await cards.aclose()
         await session.close()
         db.close()
         log.info("topbot stopped")
@@ -100,6 +113,16 @@ async def _catalog_sync(catalog: CardCatalog) -> None:
             logger.info("russian names filled", extra={"cards": filled})
     except Exception:
         logger.exception("russian names backfill failed")
+
+
+async def _cards_sync_loop(settings: Settings, cards) -> None:
+    logger = logging.getLogger("cards")
+    while True:
+        try:
+            await cards.sync()
+        except Exception:
+            logger.exception("cards sync failed")
+        await asyncio.sleep(settings.cards_sync_interval_s)
 
 
 async def _alert(logger: logging.Logger, action, *args) -> None:

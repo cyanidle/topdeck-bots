@@ -4,14 +4,12 @@ import asyncio
 import contextlib
 import itertools
 import logging
-import re
 import tempfile
 import time
-from dataclasses import replace
 from html import escape
 from pathlib import Path
 
-from aiogram import Bot, F, Router
+from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError,
                                 TelegramNetworkError)
@@ -22,21 +20,21 @@ from aiogram.types import (Animation, BotCommand, CallbackQuery, Document, Error
                            InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoSize,
                            Video, VideoNote)
 
-from topbot.catalog import CardCatalog
+from cardsapi.client import CardsClient
+from cardsapi.db import normalize_identity, normalize_number
+
 from topbot.matching import normalize
 from topbot.messages import plural
 from topbot.models import Card
 
 from .config import Settings
-from .db import CollectDatabase, normalize_identity, normalize_number
 from .imports import (PAGE_SIZE as LIST_PAGE_SIZE, TARGETS as IMPORT_TARGETS, Button,
                       ImportItem, ImportSession, import_buttons, import_text, parse_card_list,
                       result_text)
 from .matches import (SALE_NOTE, WANT_NOTE, card_title, dm_link, dm_text,
                       ignore_button_text, match_text, relay_text, sale_label, seller_label)
 from .models import CollectionEntry, MatchGroup
-from .resolver import PrintResolver
-from .scanner import IMAGE_SUFFIXES, VIDEO_SUFFIXES, report_cards, scan_media
+from .scanner import IMAGE_SUFFIXES, VIDEO_SUFFIXES, report_cards
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -50,7 +48,6 @@ MATCH_SCAN_INTERVAL_S = 300
 VIEW_KINDS = {"collection": "📦 Коллекция", "sale": "🏷 Продаю", "want": "⭐ Хочу"}
 ONE_ID_CALLBACKS = ("del", "sdel", "wdel", "ignore", "relayask", "relayto")
 TWO_PART_CALLBACKS = ("cnt", "scnt")
-CYRILLIC = re.compile(r"[а-яё]", re.I)
 RELAY_TEXT_LIMIT = 3500
 MediaObject = PhotoSize | VideoNote | Video | Animation | Document
 
@@ -80,10 +77,7 @@ class ImportFlow(StatesGroup):
 
 
 class Context:
-    db: CollectDatabase | None = None
-    resolver: PrintResolver | None = None
-    catalog: CardCatalog | None = None
-    set_codes: list[str] = []
+    cards: CardsClient | None = None
     settings: Settings | None = None
     scan_lock: asyncio.Lock | None = None
     bot: Bot | None = None
@@ -109,16 +103,25 @@ COMMANDS = [
 ]
 
 
-def init_context(settings: Settings, db: CollectDatabase, resolver: PrintResolver,
-                 set_codes: list[str], bot: Bot, catalog: CardCatalog) -> None:
+def init_context(settings: Settings, cards: CardsClient, bot: Bot) -> None:
     ctx.settings = settings
-    ctx.db = db
-    ctx.resolver = resolver
-    ctx.catalog = catalog
-    ctx.set_codes = set_codes
+    ctx.cards = cards
     ctx.scan_lock = asyncio.Lock()
     ctx.bot = bot
-    log.info("context ready", extra={"set_codes": len(ctx.set_codes), "db": settings.db_path})
+    log.info("context ready", extra={"source": settings.source()})
+
+
+class UserSync(BaseMiddleware):
+    """Регистрирует пользователя и его участие в трейд-боте одним апдейтом."""
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if user is not None and not user.is_bot and ctx.cards is not None:
+            try:
+                await ctx.cards.ensure_user(user.id, user.username, user.first_name, trade=True)
+            except Exception:
+                log.exception("user registration failed", extra={"user": user.id})
+        return await handler(event, data)
 
 
 def create_bot(settings: Settings) -> Bot:
@@ -281,8 +284,6 @@ def display_name(user, fallback: str = "пользователь") -> str:
 def _ensure_user_obj(user) -> int | None:
     if user is None or user.is_bot:
         return None
-    ctx.db.ensure_user(user.id, user.username, user.first_name)
-    ctx.db.mark_trade_user(user.id)
     return user.id
 
 
@@ -339,7 +340,7 @@ async def cmd_add(message: Message, command: CommandObject) -> None:
                 f"Не нашёл карту «{escape(' '.join(tokens))}» — попробуй формат SET:номер (TMT:67).",
                 parse_mode="HTML")
             return
-    entry = ctx.db.change_count(user_id, identity[0], identity[1], count)
+    entry = await ctx.cards.change_count(user_id, identity[0], identity[1], count)
     card = await _resolve_quiet(*identity)
     await message.answer(f"Добавил: {escape(entry_line(entry, card))}", parse_mode="HTML")
 
@@ -360,12 +361,12 @@ async def cmd_sub(message: Message, command: CommandObject) -> None:
     if identity is None:
         await message.answer("Формат: /sub TMT:67 — убрать одну копию (или /sub TMT:67 2).")
         return
-    if ctx.db.get_card(user_id, identity[0], identity[1]) is None:
+    if await ctx.cards.get_collection_card(user_id, identity[0], identity[1]) is None:
         log.info("sub failed: not in collection", extra={
             "user": user_id, "identity": f"{identity[0]}:{identity[1]}"})
         await message.answer(f"{identity[0]}:{identity[1]} в коллекции нет.")
         return
-    entry = ctx.db.change_count(user_id, identity[0], identity[1], -count)
+    entry = await ctx.cards.change_count(user_id, identity[0], identity[1], -count)
     if entry is None:
         await message.answer(f"{identity[0]}:{identity[1]} — запись удалена (количество дошло до нуля).")
         return
@@ -384,7 +385,7 @@ async def cmd_del(message: Message, command: CommandObject) -> None:
     if identity is None:
         await message.answer("Формат: /del TMT:67 — удалить запись целиком.")
         return
-    if ctx.db.remove_card(user_id, identity[0], identity[1]):
+    if await ctx.cards.remove_card(user_id, identity[0], identity[1]):
         await message.answer(f"Удалил {identity[0]}:{identity[1]}.")
     else:
         await message.answer(f"{identity[0]}:{identity[1]} в коллекции нет.")
@@ -428,12 +429,12 @@ async def cmd_sell(message: Message, command: CommandObject) -> None:
     log.info("command /sell", extra={"user": user_id,
                                      "identity": f"{identity[0]}:{identity[1]}", "count": count})
     card = await _resolve_quiet(*identity)
-    entry = ctx.db.add_sale(user_id, identity[0], identity[1],
-                            name_norm=card.name_norm if card else "",
-                            name_en=card.name_en if card else None,
-                            name_ru=card.name_ru if card else None, count=count)
+    entry = await ctx.cards.add_sale(user_id, identity[0], identity[1],
+                                     name_norm=card.name_norm if card else "",
+                                     name_en=card.name_en if card else None,
+                                     name_ru=card.name_ru if card else None, count=count)
     await message.answer(f"В продаю: {escape(sale_label(entry))}", parse_mode="HTML")
-    await _push_match_updates(ctx.db.matching_buyers([entry.id]))
+    await _push_match_updates(await ctx.cards.matching_buyers([entry.id]))
 
 
 @router.message(Command("want"))
@@ -515,7 +516,7 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
     user_id = _ensure_user(message)
     if user_id is None:
         return
-    ctx.db.clear_relay(user_id)
+    await ctx.cards.clear_relay(user_id)
     await state.clear()
     log.info("command /cancel", extra={"user": user_id})
     await message.answer("Ок, ничего не делаю.")
@@ -591,7 +592,7 @@ async def on_unhandled(message: Message) -> None:
     text = message.text or message.caption
     if (user_id is not None and text and message.chat.type == "private"
             and not text.startswith("/")):
-        target = ctx.db.relay_target(user_id)
+        target = await ctx.cards.relay_target(user_id)
         if target is not None:
             await _relay_message(message, user_id, target)
             return
@@ -650,7 +651,8 @@ async def _apply_import(session: ImportSession, target: str) -> str:
             if card is None or not card.name_en:
                 skipped.append(item.title)
                 continue
-            if ctx.db.add_wish(session.user_id, card):
+            added_ok, _ = await ctx.cards.add_wish(session.user_id, card=card)
+            if added_ok:
                 wish_added = True
                 added += 1
                 entries += 1
@@ -663,7 +665,7 @@ async def _apply_import(session: ImportSession, target: str) -> str:
             continue
         code, number = identity
         if target == "collection":
-            entry = ctx.db.change_count(session.user_id, code, number, item.count)
+            entry = await ctx.cards.change_count(session.user_id, code, number, item.count)
             if entry is None:
                 skipped.append(item.title)
                 continue
@@ -671,10 +673,10 @@ async def _apply_import(session: ImportSession, target: str) -> str:
             entries += 1
             continue
         card = await _resolve_quiet(code, number)
-        sale = ctx.db.add_sale(session.user_id, code, number,
-                               name_norm=card.name_norm if card else "",
-                               name_en=card.name_en if card else None,
-                               name_ru=card.name_ru if card else None, count=item.count)
+        sale = await ctx.cards.add_sale(session.user_id, code, number,
+                                        name_norm=card.name_norm if card else "",
+                                        name_en=card.name_en if card else None,
+                                        name_ru=card.name_ru if card else None, count=item.count)
         sale_ids.append(sale.id)
         added += item.count
         entries += 1
@@ -683,7 +685,7 @@ async def _apply_import(session: ImportSession, target: str) -> str:
                                       "cards": added, "entries": entries,
                                       "skipped": len(skipped)})
     if sale_ids:
-        await _push_match_updates(ctx.db.matching_buyers(sale_ids))
+        await _push_match_updates(await ctx.cards.matching_buyers(sale_ids))
     if wish_added:
         await _push_match_updates([session.user_id])
     return result_text(target, added, entries, skipped)
@@ -806,14 +808,14 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 async def _item_label(user_id: int, kind: str, item_id: int) -> str | None:
     if kind == "collection":
-        entry = ctx.db.entry_by_id(user_id, item_id)
+        entry = await ctx.cards.collection_entry(user_id, item_id)
         if entry is None:
             return None
-        return entry_line(entry, ctx.db.cached_print(entry.set_code, entry.number))
+        return entry_line(entry, await _resolve_quiet(entry.set_code, entry.number))
     if kind == "sale":
-        entry = ctx.db.sale_by_id(user_id, item_id)
+        entry = await ctx.cards.sale_by_id(user_id, item_id)
         return sale_label(entry) if entry else None
-    item = next((row for row in ctx.db.watchlist(user_id) if row.card_id == item_id), None)
+    item = next((row for row in await ctx.cards.watchlist(user_id) if row.card_id == item_id), None)
     return (item.name_ru or item.name_en) if item else None
 
 
@@ -859,47 +861,45 @@ async def _move_item(user_id: int, kind: str, item_id: int, target: str) -> tupl
     if kind == target:
         return False, "Это тот же список"
     if kind == "collection":
-        entry = ctx.db.entry_by_id(user_id, item_id)
+        entry = await ctx.cards.collection_entry(user_id, item_id)
         if entry is None:
             return False, "Записи уже нет"
-        card = ctx.db.cached_print(entry.set_code, entry.number) or await _resolve_quiet(
-            entry.set_code, entry.number)
+        card = await _resolve_quiet(entry.set_code, entry.number)
         if target == "sale":
-            sale = ctx.db.add_sale(user_id, entry.set_code, entry.number,
-                                   name_norm=card.name_norm if card else "",
-                                   name_en=card.name_en if card else None,
-                                   name_ru=card.name_ru if card else None, count=entry.count)
-            ctx.db.remove_by_id(user_id, entry.id)
-            await _push_match_updates(ctx.db.matching_buyers([sale.id]))
+            sale = await ctx.cards.add_sale(user_id, entry.set_code, entry.number,
+                                            name_norm=card.name_norm if card else "",
+                                            name_en=card.name_en if card else None,
+                                            name_ru=card.name_ru if card else None, count=entry.count)
+            await ctx.cards.remove_collection_entry(user_id, entry.id)
+            await _push_match_updates(await ctx.cards.matching_buyers([sale.id]))
             return True, f"В продаю: {sale_label(sale)}"
         if card is None:
             return False, "Не нашёл карту в Scryfall"
-        added = ctx.db.add_wish(user_id, card)
-        ctx.db.remove_by_id(user_id, entry.id)
+        added, _ = await ctx.cards.add_wish(user_id, card=card)
+        await ctx.cards.remove_collection_entry(user_id, entry.id)
         if added:
             await _push_match_updates([user_id])
         return True, f"В вишлист: {card.name_ru or card.name_en}"
     if kind == "sale":
-        entry = ctx.db.sale_by_id(user_id, item_id)
+        entry = await ctx.cards.sale_by_id(user_id, item_id)
         if entry is None:
             return False, "Записи уже нет"
         if target == "collection":
-            updated = ctx.db.change_count(user_id, entry.set_code, entry.number, entry.count)
-            ctx.db.remove_sale(user_id, entry.id)
+            updated = await ctx.cards.change_count(user_id, entry.set_code, entry.number, entry.count)
+            await ctx.cards.remove_sale(user_id, entry.id)
             if updated is None:
                 return False, "Не смог перенести"
-            card = ctx.db.cached_print(updated.set_code, updated.number)
+            card = await _resolve_quiet(updated.set_code, updated.number)
             return True, f"В коллекцию: {entry_line(updated, card)}"
-        card = ctx.db.cached_print(entry.set_code, entry.number) or await _resolve_quiet(
-            entry.set_code, entry.number)
+        card = await _resolve_quiet(entry.set_code, entry.number)
         if card is None or not card.name_en:
             return False, "Не нашёл карту в Scryfall"
-        added = ctx.db.add_wish(user_id, card)
-        ctx.db.remove_sale(user_id, entry.id)
+        added, _ = await ctx.cards.add_wish(user_id, card=card)
+        await ctx.cards.remove_sale(user_id, entry.id)
         if added:
             await _push_match_updates([user_id])
         return True, f"В вишлист: {card.name_ru or card.name_en}"
-    item = next((row for row in ctx.db.watchlist(user_id) if row.card_id == item_id), None)
+    item = next((row for row in await ctx.cards.watchlist(user_id) if row.card_id == item_id), None)
     if item is None:
         return False, "Карты уже нет в вишлисте"
     card = await _card_by_name(item.name_en)
@@ -907,17 +907,16 @@ async def _move_item(user_id: int, kind: str, item_id: int, target: str) -> tupl
         return False, "Не нашёл печать в Scryfall"
     code, number = card.set_code.upper(), normalize_number(card.collector_no)
     if target == "collection":
-        updated = ctx.db.change_count(user_id, code, number, 1)
+        updated = await ctx.cards.change_count(user_id, code, number, 1)
         if updated is None:
             return False, "Не смог перенести"
         result = f"В коллекцию: {entry_line(updated, card)}"
     else:
-        sale = ctx.db.add_sale(user_id, code, number, name_norm=card.name_norm,
-                               name_en=card.name_en, name_ru=card.name_ru, count=1)
-        await _push_match_updates(ctx.db.matching_buyers([sale.id]))
+        sale = await ctx.cards.add_sale(user_id, code, number, name_norm=card.name_norm,
+                                        name_en=card.name_en, name_ru=card.name_ru, count=1)
+        await _push_match_updates(await ctx.cards.matching_buyers([sale.id]))
         result = f"В продаю: {sale_label(sale)}"
-    ctx.db.remove_from_watchlist(user_id, item.card_id)
-    ctx.db.invalidate_lot_matches()
+    await ctx.cards.remove_wish(user_id, item.card_id)
     return True, result
 
 
@@ -930,7 +929,7 @@ async def cb_count(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     _, entry_id, delta = parsed
-    entry = ctx.db.entry_by_id(callback.from_user.id, entry_id)
+    entry = await ctx.cards.collection_entry(callback.from_user.id, entry_id)
     if entry is None:
         log.info("callback cnt: stale entry", extra={"user": callback.from_user.id,
                                                      "entry": entry_id})
@@ -938,11 +937,11 @@ async def cb_count(callback: CallbackQuery) -> None:
         return
     log.info("callback cnt", extra={"user": callback.from_user.id, "entry": entry_id,
                                     "identity": f"{entry.set_code}:{entry.number}", "delta": delta})
-    updated = ctx.db.change_count(callback.from_user.id, entry.set_code, entry.number, delta)
+    updated = await ctx.cards.change_count(callback.from_user.id, entry.set_code, entry.number, delta)
     if updated is None:
         await callback.answer(f"{entry.set_code}:{entry.number} — удалена (количество дошло до нуля).")
     else:
-        card = ctx.db.cached_print(updated.set_code, updated.number)
+        card = await _resolve_quiet(updated.set_code, updated.number)
         await callback.answer(entry_line(updated, card))
     text, keyboard = await _render_view(callback.from_user.id, "collection")
     await _edit_message(callback, text, keyboard)
@@ -957,7 +956,7 @@ async def cb_delete(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     log.info("callback del", extra={"user": callback.from_user.id, "entry": parsed[1]})
-    removed = ctx.db.remove_by_id(callback.from_user.id, parsed[1])
+    removed = await ctx.cards.remove_collection_entry(callback.from_user.id, parsed[1])
     await callback.answer("Удалил." if removed else "Запись уже удалена.", show_alert=not removed)
     text, keyboard = await _render_view(callback.from_user.id, "collection")
     await _edit_message(callback, text, keyboard)
@@ -995,11 +994,11 @@ async def cb_sale_count(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     _, entry_id, delta = parsed
-    entry = ctx.db.sale_by_id(user_id, entry_id)
+    entry = await ctx.cards.sale_by_id(user_id, entry_id)
     if entry is None:
         await callback.answer("Запись уже удалена", show_alert=True)
         return
-    updated = ctx.db.change_sale_count(user_id, entry.id, delta)
+    updated = await ctx.cards.change_sale_count(user_id, entry.id, delta)
     log.info("callback sale count", extra={"user": user_id, "entry": entry.id, "delta": delta})
     if updated is None:
         await callback.answer("Запись удалена (количество дошло до нуля).")
@@ -1017,7 +1016,7 @@ async def cb_sale_delete(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     entry_id = parsed[1]
-    removed = ctx.db.remove_sale(user_id, entry_id)
+    removed = await ctx.cards.remove_sale(user_id, entry_id)
     log.info("callback sale delete", extra={"user": user_id, "entry": entry_id,
                                             "found": removed is not None})
     await callback.answer("Удалил." if removed else "Запись уже удалена.",
@@ -1035,9 +1034,7 @@ async def cb_want_delete(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     card_id = parsed[1]
-    removed = ctx.db.remove_from_watchlist(user_id, card_id)
-    if removed:
-        ctx.db.invalidate_lot_matches()
+    removed = await ctx.cards.remove_wish(user_id, card_id)
     log.info("callback want delete", extra={"user": user_id, "card_id": card_id,
                                             "found": removed})
     await callback.answer("Убрал из вишлиста." if removed else "Карты уже нет в вишлисте.",
@@ -1055,7 +1052,7 @@ async def cb_ignore(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     seller_id = parsed[1]
-    ctx.db.ignore_seller(user_id, seller_id)
+    await ctx.cards.ignore_seller(user_id, seller_id)
     log.info("callback ignore match", extra={"user": user_id, "seller": seller_id})
     await callback.answer("Скрыл матчи с этим трейдером")
     with contextlib.suppress(Exception):
@@ -1068,7 +1065,7 @@ async def cb_unignore(callback: CallbackQuery) -> None:
     if user_id is None:
         await callback.answer()
         return
-    count = ctx.db.unignore_all(user_id)
+    count = await ctx.cards.unignore_all(user_id)
     log.info("callback unignore matches", extra={"user": user_id, "count": count})
     await callback.answer(f"Вернул {count} {plural(count, 'трейдер', 'трейдера', 'трейдеров')}")
     with contextlib.suppress(Exception):
@@ -1083,12 +1080,12 @@ async def cb_relay_ask(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     seller_id = parsed[1]
-    group = next((item for item in ctx.db.find_trade_matches(user_id)
+    group = next((item for item in await ctx.cards.find_trade_matches(user_id)
                   if item.seller_id == seller_id and not item.ignored), None)
     if group is None:
         await callback.answer("Матч уже неактуален", show_alert=True)
         return
-    ctx.db.record_contact(user_id, seller_id)
+    await ctx.cards.record_contact(user_id, seller_id)
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Ответить", callback_data=f"relayto:{user_id}")]])
     try:
@@ -1116,11 +1113,11 @@ async def cb_relay_to(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     target = parsed[1]
-    if target == user_id or not ctx.db.contact_known(user_id, target):
+    if target == user_id or not await ctx.cards.contact_known(user_id, target):
         log.info("relay to rejected", extra={"user": user_id, "target": target})
         await callback.answer("Нельзя ответить этому пользователю.", show_alert=True)
         return
-    ctx.db.set_relay(user_id, target)
+    await ctx.cards.set_relay(user_id, target)
     log.info("relay armed", extra={"user": user_id, "target": target})
     await callback.answer()
     await callback.message.answer("Напиши сообщение — перешлю его собеседнику. Отменить: /cancel.")
@@ -1139,9 +1136,7 @@ async def _run_scan(path: Path, user_id: int) -> dict:
         if waited > 1.0:
             log.info("scan queued behind previous scan",
                      extra={"user": user_id, "waited_s": round(waited, 1)})
-        return await asyncio.to_thread(scan_media, str(path), ctx.set_codes,
-                                       ctx.settings.scan_stride,
-                                       ctx.settings.phash_index_path)
+        return await ctx.cards.scan(path, ctx.settings.scan_stride)
 
 
 async def _apply_scan(placeholder: Message, user_id: int, report: dict) -> None:
@@ -1177,7 +1172,7 @@ async def _items_from_scan(user_id: int, cards) -> list[ImportItem]:
     names: dict[tuple[str, str], Card] = {}
     if prints:
         try:
-            names = await ctx.resolver.resolve_missing(prints)
+            names = await ctx.cards.resolve_prints(prints)
         except Exception:
             log.exception("scan names resolve failed", extra={"user": user_id})
     merged: dict[str, ImportItem] = {}
@@ -1243,7 +1238,7 @@ async def _import_item_for(query: str, count: int) -> ImportItem | None:
     if candidates:
         return await _name_item(query, count, candidates[0], confidence=0.5,
                                 note="похоже на это")
-    known = ctx.db.find_card(query.strip())
+    known = await ctx.cards.find_card(query.strip())
     if known is not None and known.name_en:
         return await _name_item(query, count, known.name_en, confidence=0.4,
                                 note="из общего каталога")
@@ -1263,7 +1258,7 @@ async def _name_item(query: str, count: int, name: str, *, confidence: float,
 
 async def _resolve_quiet(set_code: str, number: str) -> Card | None:
     try:
-        return await ctx.resolver.resolve(set_code, number)
+        return await ctx.cards.resolve_print(set_code, number)
     except Exception:
         log.exception("print resolve failed", extra={"set": set_code, "number": number})
         return None
@@ -1280,51 +1275,21 @@ async def _identity_by_name(query: str) -> tuple[str, str] | None:
 
 
 async def _card_by_name(query: str) -> Card | None:
-    scryfall = ctx.resolver.scryfall
-    if scryfall is None or len(query) < NAME_QUERY_MIN:
+    if len(query) < NAME_QUERY_MIN:
         return None
     try:
-        card = await scryfall.named_exact(query) or await scryfall.named_fuzzy(query)
+        return await ctx.cards.resolve_card(query)
     except Exception:
         log.exception("name lookup failed", extra={"query": query})
         return None
-    if card is None:
-        return None
-    if card.set_code and card.collector_no:
-        ctx.db.cache_print(card.set_code.upper(), normalize_number(card.collector_no), card)
-    if not card.name_ru:
-        try:
-            card = replace(card, name_ru=await scryfall.localized_name(card.name_en))
-        except Exception:
-            log.info("localized name lookup failed", extra={"card": card.name_en})
-    return card
 
 
 async def _want_candidates(query: str) -> list[str]:
-    found = list(await ctx.catalog.suggest(query, SUGGEST_LIMIT))
-    scryfall = ctx.resolver.scryfall
-    if scryfall is not None and len(found) < SUGGEST_LIMIT:
-        try:
-            if CYRILLIC.search(query):
-                for pattern in (f"{query}*", query):
-                    try:
-                        cards = await scryfall.search_multilingual(pattern, SUGGEST_LIMIT)
-                    except Exception:
-                        log.warning("scryfall multilingual search failed",
-                                    extra={"pattern": pattern}, exc_info=True)
-                        continue
-                    for card in cards:
-                        if card.name_en and card.name_en not in found:
-                            found.append(card.name_en)
-                            ctx.catalog.remember_card_name(card.name_en, card.name_ru)
-                    if len(found) >= SUGGEST_LIMIT:
-                        break
-            elif ctx.catalog.count() > 0:
-                found += [name for name in await scryfall.autocomplete(query)
-                          if name not in found]
-        except Exception:
-            log.warning("scryfall suggestions failed", exc_info=True)
-    found = list(dict.fromkeys(found))[:SUGGEST_LIMIT]
+    try:
+        found = list(await ctx.cards.suggest(query, SUGGEST_LIMIT))
+    except Exception:
+        log.warning("suggestions failed", extra={"query": query}, exc_info=True)
+        found = []
     if found:
         return found
     card = await _card_by_name(query)
@@ -1363,7 +1328,7 @@ async def _process_want(message: Message, state: FSMContext, query: str) -> None
         await message.answer(f"«{query}» — {len(candidates)} совпадений, выбери нужное:",
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return
-    known = ctx.db.find_card(query)
+    known = await ctx.cards.find_card(query)
     if known is not None and known.name_en:
         await state.clear()
         await _add_wish_message(message, user_id, known.name_en)
@@ -1375,7 +1340,7 @@ async def _process_want(message: Message, state: FSMContext, query: str) -> None
 
 async def _add_wish_message(message: Message, user_id: int, name: str,
                             edit: bool = False) -> None:
-    card = await _card_by_name(name) or ctx.db.find_card(name)
+    card = await _card_by_name(name) or await ctx.cards.find_card(name)
     if card is None or not card.name_en:
         log.info("want add failed: card not resolved", extra={"user": user_id, "query": name})
         text = (f"Не нашёл карту «{escape(name)}» — введи английское имя "
@@ -1386,9 +1351,17 @@ async def _add_wish_message(message: Message, user_id: int, name: str,
         else:
             await message.answer(text, parse_mode="HTML")
         return
-    added = ctx.db.add_wish(user_id, card)
-    if ctx.catalog is not None:
-        ctx.catalog.remember_card_name(card.name_en, card.name_ru)
+    added, card = await ctx.cards.add_wish(user_id, card=card)
+    if card is None:
+        log.info("want add failed: card not resolved", extra={"user": user_id, "query": name})
+        text = (f"Не нашёл карту «{escape(name)}» — введи английское имя "
+                "или добавь её через бот аукционов.")
+        if edit:
+            with contextlib.suppress(Exception):
+                await message.edit_text(text, parse_mode="HTML")
+        else:
+            await message.answer(text, parse_mode="HTML")
+        return
     log.info("want add", extra={"user": user_id, "card": card.name_en, "new": added})
     if not added:
         text = f"«{escape(card.name_en)}» уже в вишлисте."
@@ -1415,17 +1388,29 @@ def _page_header(kind: str, cards: int, entries: int, page: int, pages: int) -> 
     return head
 
 
+async def _print_cards(entries) -> dict[tuple[str, str], Card]:
+    keys = [(entry.set_code, entry.number) for entry in entries if entry.set_code and entry.number]
+    if not keys:
+        return {}
+    try:
+        return await ctx.cards.resolve_prints(keys)
+    except Exception:
+        log.exception("print resolve for view failed", extra={"keys": len(keys)})
+        return {}
+
+
 async def _render_view(user_id: int, kind: str,
                        page: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
     if page is None:
         page = _view_pages.get((user_id, kind), 0)
     if kind == "collection":
-        entries = ctx.db.list_cards(user_id)
+        entries = await ctx.cards.list_collection(user_id)
         page, pages, start = _page_bounds(len(entries), page)
         chunk = entries[start:start + LIST_PAGE_SIZE]
         cards = sum(entry.count for entry in entries)
+        prints = await _print_cards(chunk)
         lines = [f"{start + offset}. "
-                 f"{entry_line(entry, ctx.db.cached_print(entry.set_code, entry.number))}"
+                 f"{entry_line(entry, prints.get((entry.set_code, entry.number)))}"
                  for offset, entry in enumerate(chunk, start=1)]
         text = _page_header(kind, cards, len(entries), page, pages)
         if lines:
@@ -1435,17 +1420,10 @@ async def _render_view(user_id: int, kind: str,
         rows = [_item_row(kind, entry.id, start + offset)
                 for offset, entry in enumerate(chunk, start=1)]
     elif kind == "sale":
-        entries = ctx.db.list_sale(user_id)
-        missing = [(entry.set_code, entry.number) for entry in entries
-                   if not entry.name_norm and entry.set_code and entry.number]
-        if missing:
-            try:
-                names = await ctx.resolver.resolve_missing(missing)
-            except Exception:
-                log.exception("sale names resolve failed", extra={"user": user_id})
-                names = {}
-            if names and ctx.db.fill_sale_names(user_id, names):
-                entries = ctx.db.list_sale(user_id)
+        entries = await ctx.cards.list_sale(user_id)
+        if any(not entry.name_norm and entry.set_code and entry.number for entry in entries):
+            if await ctx.cards.fill_sale_names(user_id):
+                entries = await ctx.cards.list_sale(user_id)
         page, pages, start = _page_bounds(len(entries), page)
         chunk = entries[start:start + LIST_PAGE_SIZE]
         cards = sum(entry.count for entry in entries)
@@ -1459,7 +1437,7 @@ async def _render_view(user_id: int, kind: str,
         rows = [_item_row(kind, entry.id, start + offset)
                 for offset, entry in enumerate(chunk, start=1)]
     elif kind == "want":
-        items = ctx.db.watchlist(user_id)
+        items = await ctx.cards.watchlist(user_id)
         page, pages, start = _page_bounds(len(items), page)
         chunk = items[start:start + LIST_PAGE_SIZE]
         lines = [f"{start + offset}. {item.name_ru or item.name_en}"
@@ -1493,7 +1471,7 @@ async def _edit_message(callback: CallbackQuery, text: str,
 
 
 async def _send_matches(send, user_id: int) -> None:
-    groups = ctx.db.find_trade_matches(user_id)
+    groups = await ctx.cards.find_trade_matches(user_id)
     visible = [group for group in groups if not group.ignored]
     hidden = [group for group in groups if group.ignored]
     log.info("matches view", extra={"user": user_id, "visible": len(visible),
@@ -1521,7 +1499,7 @@ async def _push_match_updates(buyer_ids: list[int]) -> None:
         log.warning("match push skipped: bot is not initialised")
         return
     for buyer_id in dict.fromkeys(buyer_ids):
-        for group in ctx.db.match_updates(buyer_id):
+        for group in await ctx.cards.match_updates(buyer_id):
             try:
                 await ctx.bot.send_message(buyer_id, escape(match_text(group)), parse_mode="HTML",
                                            reply_markup=match_keyboard(group))
@@ -1529,13 +1507,13 @@ async def _push_match_updates(buyer_ids: list[int]) -> None:
                 log.exception("match push failed", extra={"buyer": buyer_id,
                                                           "seller": group.seller_id})
                 continue
-            ctx.db.record_match_push(buyer_id, group.seller_id, group.signature)
+            await ctx.cards.record_match_push(buyer_id, group.seller_id, group.signature)
             log.info("match pushed", extra={"buyer": buyer_id, "seller": group.seller_id,
                                             "cards": group.count})
 
 
 async def _scan_matches() -> None:
-    buyers = ctx.db.trade_user_ids()
+    buyers = await ctx.cards.trade_user_ids()
     if not buyers:
         return
     log.debug("match scan", extra={"buyers": len(buyers)})
@@ -1566,6 +1544,6 @@ async def _relay_message(message: Message, user_id: int, target: int) -> None:
         log.exception("relay forward failed", extra={"user": user_id, "target": target})
         await message.answer("Не смог переслать сообщение — попробуй ещё раз позже.")
         return
-    ctx.db.clear_relay(user_id)
+    await ctx.cards.clear_relay(user_id)
     log.info("relay forwarded", extra={"user": user_id, "target": target, "chars": len(text)})
     await message.answer("Переслал.")

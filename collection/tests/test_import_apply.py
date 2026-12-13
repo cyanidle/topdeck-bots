@@ -3,25 +3,23 @@ from __future__ import annotations
 import asyncio
 import unittest
 
-from topbot.catalog import CardCatalog
 from topbot.models import Card
 
 from collectbot import bot as trade_bot
 from collectbot.config import Settings
-from collectbot.db import CollectDatabase
 from collectbot.imports import ImportItem, ImportSession
-from collectbot.resolver import PrintResolver
+
+from .support import FakeScryfall, make_cards
 
 
 class ApplyImportTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
-        self.db.ensure_user(7, "trader", "Trader")
         print_card = Card(name_en="Ninja Teen", name_ru="Ниндзя-подросток", set_code="TMT",
                           collector_no="67")
-        self.db.cache_print("TMT", "67", print_card)
-        trade_bot.init_context(Settings(), self.db, PrintResolver(self.db, None), [], None,
-                               CardCatalog(self.db, None))
+        self.scryfall = FakeScryfall([print_card])
+        self.cards, self.db = make_cards(self.scryfall)
+        self.db.ensure_user(7, "trader", "Trader")
+        trade_bot.init_context(Settings(), self.cards, None)
         trade_bot.ctx.bot = None
 
     def tearDown(self):
@@ -35,7 +33,7 @@ class ApplyImportTest(unittest.TestCase):
         session = self.session(ImportItem(query="TMT:67", identity="TMT:67", name="Ninja Teen",
                                           count=3))
         text = asyncio.run(trade_bot._apply_import(session, "collection"))
-        entry = self.db.get_card(7, "TMT", "67")
+        entry = self.db.get_collection_card(7, "TMT", "67")
         self.assertEqual(entry.count, 3)
         self.assertIn("Добавил в 📦 Коллекция: 3 карты, 1 запись.", text)
 
@@ -53,7 +51,8 @@ class ApplyImportTest(unittest.TestCase):
         self.assertEqual(names, ["Ninja Teen"])
 
     def test_want_duplicate_is_reported(self):
-        self.db.add_wish(7, self.db.cached_print("TMT", "67"))
+        card = self.db.resolve_print("TMT", "67")
+        self.db.add_wish(7, card=card)
         session = self.session(ImportItem(query="TMT:67", identity="TMT:67", name="Ninja Teen"))
         text = asyncio.run(trade_bot._apply_import(session, "want"))
         self.assertIn("Добавил в ⭐ Хочу: 0 карт", text)
@@ -62,7 +61,7 @@ class ApplyImportTest(unittest.TestCase):
     def test_unresolved_item_is_skipped_not_lost(self):
         session = self.session(ImportItem(query="TMT:67", identity="TMT:67", note="печати нет в Scryfall"))
         text = asyncio.run(trade_bot._apply_import(session, "collection"))
-        self.assertIsNone(self.db.get_card(7, "TMT", "67"))
+        self.assertIsNone(self.db.get_collection_card(7, "TMT", "67"))
         self.assertIn("Не добавил: TMT:67", text)
         self.assertIn("Добавил в 📦 Коллекция: 0 карт", text)
 

@@ -18,6 +18,9 @@ SETS_SYNCED_KEY = "sets_synced_at"
 FINISH_CHUNK = 500
 WINDOWS_MIGRATION_KEY = "windows_migration_version"
 WINDOWS_MIGRATION_VERSION = 1
+CARDS_SYNC_REV_KEY = "cards_sync_rev"
+CATALOG_SYNC_REV_KEY = "cards_sync_catalog_rev"
+CATALOG_SYNC_TS_KEY = "cards_sync_catalog_ts"
 
 log = logging.getLogger(__name__)
 
@@ -565,6 +568,99 @@ class Database:
             if row is not None:
                 return Card(id=int(row["id"]), name_en=row["name_en"], name_ru=row["name_ru"])
         return None
+
+    def mirror_user(self, user: User) -> None:
+        self.conn.execute(
+            "INSERT INTO users(id, username, windows_json, muted_until, created_at, last_seen_at)"
+            " VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=COALESCE(excluded.username,"
+            " users.username), windows_json=excluded.windows_json, muted_until=excluded.muted_until",
+            (user.id, user.username, json.dumps(sorted(user.windows, reverse=True)), user.muted_until,
+             int(time.time()), int(time.time())),
+        )
+
+    def mirror_card(self, card: Card) -> int | None:
+        if card.id is None:
+            return None
+        self.conn.execute(
+            "INSERT INTO cards(id, name_en, name_ru, name_norm, oracle_id, scryfall_id, set_code,"
+            " collector_no, image_url) VALUES(?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(id) DO UPDATE SET name_en=excluded.name_en,"
+            " name_ru=COALESCE(excluded.name_ru, cards.name_ru), image_url=excluded.image_url",
+            (card.id, card.name_en, card.name_ru, card.name_norm, card.oracle_id, card.scryfall_id,
+             card.set_code, card.collector_no, card.image_url),
+        )
+        return card.id
+
+    def mirror_watchlist_add(self, user_id: int, card_id: int) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO watchlist(user_id, card_id, created_at) VALUES(?,?,?)",
+                          (user_id, card_id, int(time.time())))
+
+    def watchlist_signature(self) -> tuple[tuple[int, int], ...]:
+        return tuple(sorted((int(row["user_id"]), int(row["card_id"]))
+                            for row in self.conn.execute("SELECT user_id, card_id FROM watchlist")))
+
+    def mirror_core(self, cards: Sequence[dict], watchlist: Sequence[dict],
+                    users: Sequence[dict]) -> bool:
+        signature = tuple(sorted((int(row["user_id"]), int(row["card_id"])) for row in watchlist))
+        changed = signature != self.watchlist_signature()
+        self.conn.execute("BEGIN")
+        try:
+            for row in cards:
+                self.conn.execute(
+                    "INSERT INTO cards(id, name_en, name_ru, name_norm, oracle_id, scryfall_id, set_code,"
+                    " collector_no, image_url, scryfall_ts, source) VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(id) DO UPDATE SET name_en=excluded.name_en, name_ru=excluded.name_ru,"
+                    " name_norm=excluded.name_norm, oracle_id=excluded.oracle_id,"
+                    " scryfall_id=excluded.scryfall_id, set_code=excluded.set_code,"
+                    " collector_no=excluded.collector_no, image_url=excluded.image_url,"
+                    " scryfall_ts=excluded.scryfall_ts, source=excluded.source",
+                    (row["id"], row["name_en"], row["name_ru"], row["name_norm"], row["oracle_id"],
+                     row["scryfall_id"], row["set_code"], row["collector_no"], row["image_url"],
+                     row["scryfall_ts"], row["source"]),
+                )
+            for row in users:
+                self.conn.execute(
+                    "INSERT INTO users(id, username, first_name, tz, lang, windows_json, new_lot_alerts,"
+                    " muted_until, created_at, last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(id) DO UPDATE SET username=excluded.username,"
+                    " first_name=excluded.first_name, tz=excluded.tz, lang=excluded.lang,"
+                    " windows_json=excluded.windows_json, new_lot_alerts=excluded.new_lot_alerts,"
+                    " muted_until=excluded.muted_until, last_seen_at=excluded.last_seen_at",
+                    (row["id"], row["username"], row["first_name"], row["tz"], row["lang"],
+                     row["windows_json"], row["new_lot_alerts"], row["muted_until"], row["created_at"],
+                     row["last_seen_at"]),
+                )
+            self.conn.execute("DELETE FROM watchlist")
+            self.conn.executemany(
+                "INSERT INTO watchlist(id, user_id, card_id, note, created_at) VALUES(?,?,?,?,?)",
+                [(row["id"], row["user_id"], row["card_id"], row["note"], row["created_at"])
+                 for row in watchlist],
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return changed
+
+    def mirror_catalog(self, card_names: Sequence[dict], sets: Sequence[dict], rev: int) -> int:
+        self.conn.execute("BEGIN")
+        try:
+            self.conn.execute("DELETE FROM card_names")
+            self.conn.executemany(
+                "INSERT INTO card_names(name, name_norm, lang) VALUES(?,?,?)",
+                [(row["name"], row["name_norm"], row["lang"]) for row in card_names],
+            )
+            self.conn.execute("DELETE FROM sets")
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO sets(code, name, name_norm) VALUES(?,?,?)",
+                [(row["code"], row["name"], row["name_norm"]) for row in sets],
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.set_meta(CATALOG_SYNC_REV_KEY, str(rev))
+        return len(card_names)
 
     def save_card_offers(self, card_id: int, offers: Sequence[Offer], now: int) -> int:
         best: dict[str, Offer] = {}

@@ -6,45 +6,23 @@ from datetime import datetime, timezone
 
 from aiogram.types import Animation, Chat, Document, Message, PhotoSize, Video, VideoNote
 
-from topbot.catalog import CardCatalog
 from topbot.models import Card
 
 from collectbot import bot as trade_bot
 from collectbot.bot import (_item_row, _markup, _page_bounds, classify_media, entry_line,
                             media_info, media_meta, parse_callback)
 from collectbot.config import Settings
-from collectbot.db import CollectDatabase
 from collectbot.models import CollectionEntry
-from collectbot.resolver import PrintResolver
 
-
-class FakeScryfall:
-    def __init__(self, cards: list[Card]):
-        self.cards = cards
-
-    async def search_multilingual(self, pattern: str, limit: int) -> list[Card]:
-        return self.cards[:limit]
-
-    async def autocomplete(self, query: str) -> list[str]:
-        return []
-
-    async def named_exact(self, query: str) -> Card | None:
-        return None
-
-    async def named_fuzzy(self, query: str) -> Card | None:
-        return None
-
-    async def localized_name(self, name: str) -> str | None:
-        return None
+from .support import FakeScryfall, make_cards
 
 
 class WantCandidatesTest(unittest.TestCase):
     def setUp(self):
-        self.db = CollectDatabase(":memory:")
-        self.db.ensure_user(7, "buyer", "Buyer")
         self.scryfall = FakeScryfall([Card(name_en="Lightning Bolt", name_ru="Молния")])
-        trade_bot.init_context(Settings(), self.db, PrintResolver(self.db, self.scryfall),
-                               [], None, CardCatalog(self.db, None))
+        self.cards, self.db = make_cards(self.scryfall)
+        self.db.ensure_user(7, "buyer", "Buyer")
+        trade_bot.init_context(Settings(), self.cards, None)
 
     def tearDown(self):
         self.db.close()
@@ -56,7 +34,6 @@ class WantCandidatesTest(unittest.TestCase):
     def test_missing_card_yields_no_candidates(self):
         self.scryfall.cards = []
         self.assertEqual(asyncio.run(trade_bot._want_candidates("Молния")), [])
-
 
 def message_with(**kwargs) -> Message:
     return Message(message_id=1, date=datetime(2026, 11, 22, tzinfo=timezone.utc),

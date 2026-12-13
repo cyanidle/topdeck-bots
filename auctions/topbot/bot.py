@@ -4,7 +4,6 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import replace
 from html import escape
 from typing import Sequence
 
@@ -19,6 +18,7 @@ from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, Inli
 from aiohttp import ClientError
 
 from .broadcast import broadcast, broadcast_text
+from .cards_api import CardsClient, LocalCardsApi
 from .catalog import CardCatalog
 from .clients.topdeck import TopdeckClient, lot_url
 from .clients.scryfall import ScryfallClient
@@ -53,6 +53,25 @@ class Context:
     bot_username: str = ""
     admin_ids: tuple[int, ...] = ()
     admin_usernames: tuple[str, ...] = ()
+    _cards: CardsClient | None = None
+
+    @property
+    def cards(self) -> CardsClient | None:
+        """Локальный бэкенд собирается из ctx.db/catalog/scryfall, если не задан явно."""
+        if self.db is None:
+            return self._cards
+        if isinstance(self._cards, LocalCardsApi):
+            if self._cards.db is self.db:
+                return self._cards
+        elif self._cards is not None:
+            return self._cards
+        self._cards = LocalCardsApi(self.db, self.catalog or CardCatalog(self.db, self.scryfall),
+                                    self.scryfall)
+        return self._cards
+
+    @cards.setter
+    def cards(self, value: CardsClient | None) -> None:
+        self._cards = value
 
 
 ctx = Context()
@@ -128,33 +147,8 @@ def _database() -> Database:
     return ctx.db
 
 
-def _catalog() -> CardCatalog:
-    if ctx.catalog is None:
-        raise RuntimeError("catalog is not initialised")
-    return ctx.catalog
-
-
-async def _add_card(user_id: int, name: str) -> tuple[bool, str]:
-    card: Card | None = None
-    if ctx.scryfall is not None:
-        card = await ctx.scryfall.named_exact(name) or await ctx.scryfall.named_fuzzy(name)
-        if card is not None and not card.name_ru:
-            try:
-                card = replace(card, name_ru=await ctx.scryfall.localized_name(card.name_en))
-            except Exception:
-                log.warning("localized name lookup failed", extra={"card": card.name_en}, exc_info=True)
-    card = card or Card(name_en=name)
-    db = _database()
-    db.ensure_user(user_id)
-    card_id = db.upsert_card(card.name_en, card.name_norm, name_ru=card.name_ru,
-                             oracle_id=card.oracle_id, scryfall_id=card.scryfall_id,
-                             set_code=card.set_code, collector_no=card.collector_no,
-                             image_url=card.image_url)
-    _catalog().remember_card_name(card.name_en, card.name_ru)
-    added = db.add_to_watchlist(user_id, card_id)
-    db.invalidate_lot_matches()
-    ensure_matches(db)
-    return added, card.name_en
+async def _add_card(user_id: int, name: str, card: Card | None = None) -> tuple[bool, str]:
+    return await ctx.cards.add_wish(user_id, name, card)
 
 
 def _buttons_markup(buttons: Sequence[tuple[str, str]] | None) -> InlineKeyboardMarkup | None:
@@ -171,44 +165,10 @@ def _keyboard(candidates: list[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _remember(cards: list[Card]) -> list[str]:
-    names: list[str] = []
-    for card in cards:
-        if not card.name_en:
-            continue
-        if card.name_en not in names:
-            names.append(card.name_en)
-        _catalog().remember_card_name(card.name_en, card.name_ru)
-    return names
-
-
 async def _candidates(query: str) -> list[str]:
-    local = await _catalog().suggest(query, SUGGEST_LIMIT)
-    if len(local) >= SUGGEST_LIMIT:
-        return local
-
-    scryfall = ctx.scryfall
-    found = list(local)
-    if scryfall is not None:
-        cyrillic = bool(CYRILLIC.search(query))
-        if cyrillic:
-            for pattern in (f"{query}*", query):
-                found += await _remember(await scryfall.search_multilingual(pattern, SUGGEST_LIMIT))
-                if len(found) >= SUGGEST_LIMIT:
-                    break
-        else:
-            try:
-                found += [name for name in await scryfall.autocomplete(query) if name not in found]
-            except Exception:
-                log.warning("scryfall autocomplete failed", exc_info=True)
-
-    found = list(dict.fromkeys(found))
-    if not found and scryfall is not None:
-        card = await scryfall.named_fuzzy(query)
-        found = await _remember([card] if card else [])
-    found = found[:SUGGEST_LIMIT]
+    found = await ctx.cards.suggest(query, SUGGEST_LIMIT)
     if found:
-        return found
+        return found[:SUGGEST_LIMIT]
     if CYRILLIC.search(query) and ctx.topdeck is not None:
         offers, _ = await ctx.topdeck.search_singles([query])
         names: list[str] = []
@@ -216,7 +176,7 @@ async def _candidates(query: str) -> list[str]:
             if not offer.name or offer.name in names:
                 continue
             names.append(offer.name)
-            _catalog().add_local_card(offer.name)
+        await ctx.cards.remember_names(names)
         return names[:SUGGEST_LIMIT]
     return []
 
@@ -255,7 +215,8 @@ async def _expand_items(items: list[str]) -> tuple[list[str], dict[str, list[str
 
 
 async def _process_queries(message: Message, state: FSMContext, queries: list[str]) -> None:
-    _database().ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    await ctx.cards.ensure_user(message.from_user.id, message.from_user.username,
+                                message.from_user.first_name)
     log.info("add request", extra={"user_id": message.from_user.id,
                                    "raw": " | ".join(queries)[:200]})
     added: list[str] = []
@@ -279,11 +240,11 @@ async def _process_queries(message: Message, state: FSMContext, queries: list[st
         if candidates:
             ambiguous.append((cleaned, candidates))
             continue
-        card = await ctx.scryfall.named_fuzzy(cleaned) if ctx.scryfall is not None else None
+        card = await ctx.cards.resolve_name(cleaned)
         if card is None:
             unknown.append(cleaned)
             continue
-        is_new, name = await _add_card(message.from_user.id, card.name_en)
+        is_new, name = await _add_card(message.from_user.id, card.name_en, card)
         (added if is_new else already).append(name)
 
     await _summary(message, added, already, unknown)
@@ -311,9 +272,8 @@ async def _handle_deep_link(message: Message, payload: str) -> bool:
     if kind not in ("price", "rm") or not raw_id.isdigit():
         return False
     card_id = int(raw_id)
-    db = _database()
     if kind == "rm":
-        removed = db.remove_from_watchlist(message.from_user.id, card_id)
+        removed = await ctx.cards.remove_wish(message.from_user.id, card_id)
         log.info("card removed via deep link", extra={"user_id": message.from_user.id, "card_id": card_id,
                                                      "removed": removed})
         await message.answer("Карта удалена. /list покажет актуальный список." if removed
@@ -325,9 +285,8 @@ async def _handle_deep_link(message: Message, payload: str) -> bool:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    db = _database()
     user = message.from_user
-    db.ensure_user(user.id, user.username, user.first_name)
+    await ctx.cards.ensure_user(user.id, user.username, user.first_name)
     if await _handle_deep_link(message, (message.text or "").partition(" ")[2].strip()):
         await _hide_start_message(message)
         return
@@ -350,8 +309,8 @@ async def cmd_start(message: Message) -> None:
 
 @router.message(Command("add"))
 async def cmd_add(message: Message, state: FSMContext) -> None:
-    db = _database()
-    db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    await ctx.cards.ensure_user(message.from_user.id, message.from_user.username,
+                                message.from_user.first_name)
     payload = (message.text or "").partition(" ")[2].strip()
     if not payload:
         await state.set_state(AddFlow.waiting)
@@ -545,16 +504,15 @@ async def cb_list(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("rm:"))
 async def cb_remove(callback: CallbackQuery) -> None:
-    db = _database()
     card_id = int(callback.data.split(":", 1)[1])
-    removed = db.remove_from_watchlist(callback.from_user.id, card_id)
+    removed = await ctx.cards.remove_wish(callback.from_user.id, card_id)
     await _answer(callback, "Удалено" if removed else "Уже удалено")
 
 
 @router.callback_query(F.data.startswith("skip:"))
 async def cb_skip(callback: CallbackQuery) -> None:
     db = _database()
-    db.ensure_user(callback.from_user.id, callback.from_user.username)
+    await ctx.cards.ensure_user(callback.from_user.id, callback.from_user.username)
     lot_id = int(callback.data.split(":", 1)[1])
     added = db.ignore_lot(callback.from_user.id, lot_id)
     log.info("lot ignored", extra={"user_id": callback.from_user.id, "lot_id": lot_id, "new": added})
@@ -580,7 +538,7 @@ async def cmd_remove(message: Message) -> None:
         await message.answer("В списке нет такой карты")
         return
     for item in matches:
-        db.remove_from_watchlist(message.from_user.id, item.card_id)
+        await ctx.cards.remove_wish(message.from_user.id, item.card_id)
     await message.answer("Удалено: " + ", ".join(item.name_en for item in matches))
 
 
@@ -742,8 +700,8 @@ async def cmd_broadcast(message: Message) -> None:
     await message.answer("\n".join(lines))
 
 
-def _settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    user = _database().ensure_user(user_id)
+async def _settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    user = await ctx.cards.ensure_user(user_id)
     labels = {86400: "1 день", 3600: "1 час", 900: "15 минут", 300: "5 минут"}
     lines = ["Настройки уведомлений:", "Окна до конца аукциона (нажмите, чтобы включить/выключить):"]
     for window, label in labels.items():
@@ -767,10 +725,10 @@ MUTE_OFF = ("off", "выкл")
 @router.message(Command("mute"))
 async def cmd_mute(message: Message) -> None:
     argument = (message.text or "").partition(" ")[2].strip().lower()
-    db = _database()
-    db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    await ctx.cards.ensure_user(message.from_user.id, message.from_user.username,
+                                message.from_user.first_name)
     if argument in MUTE_OFF:
-        db.update_mute(message.from_user.id, None)
+        await ctx.cards.update_mute(message.from_user.id, None)
         await message.answer("Пауза снята — уведомления приходят как обычно.")
         return
     seconds = MUTE_PERIODS.get(argument)
@@ -778,7 +736,7 @@ async def cmd_mute(message: Message) -> None:
         await message.answer("Пауза уведомлений: /mute 1h, /mute 8h или /mute off")
         return
     until = int(time.time()) + seconds
-    db.update_mute(message.from_user.id, until)
+    await ctx.cards.update_mute(message.from_user.id, until)
     log.info("notifications muted", extra={"user_id": message.from_user.id, "until": until})
     await message.answer(f"Уведомления на паузе {humanize_remaining(seconds)}, до {msk_clock(until)} (МСК).\n"
                          f"Снять паузу: /mute off")
@@ -786,19 +744,19 @@ async def cmd_mute(message: Message) -> None:
 
 @router.message(Command("settings"))
 async def cmd_settings(message: Message) -> None:
-    text, keyboard = _settings_view(message.from_user.id)
+    text, keyboard = await _settings_view(message.from_user.id)
     await message.answer(text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith("win:"))
 async def cb_toggle_window(callback: CallbackQuery) -> None:
     window = int(callback.data.split(":", 1)[1])
-    db = _database()
-    user = db.ensure_user(callback.from_user.id, callback.from_user.username, callback.from_user.first_name)
+    user = await ctx.cards.ensure_user(callback.from_user.id, callback.from_user.username,
+                                       callback.from_user.first_name)
     windows = set(user.windows)
     windows.symmetric_difference_update({window})
-    db.update_windows(user.id, tuple(windows))
-    text, keyboard = _settings_view(user.id)
+    user = await ctx.cards.update_windows(user.id, tuple(windows))
+    text, keyboard = await _settings_view(user.id)
     await _answer(callback, "Обновлено")
     if callback.message:
         await callback.message.edit_text(text, reply_markup=keyboard)
@@ -849,7 +807,7 @@ async def cb_card_price(callback: CallbackQuery) -> None:
 
 @router.message(F.text == BUTTON_SETTINGS)
 async def btn_settings(message: Message) -> None:
-    text, keyboard = _settings_view(message.from_user.id)
+    text, keyboard = await _settings_view(message.from_user.id)
     await message.answer(text, reply_markup=keyboard)
 
 
@@ -879,8 +837,9 @@ class UpdateLog(BaseMiddleware):
 
 
 def create_dispatcher(settings: Settings, db: Database, topdeck: TopdeckClient, scryfall: ScryfallClient,
-                      catalog: CardCatalog) -> Dispatcher:
+                      catalog: CardCatalog, cards: CardsClient) -> Dispatcher:
     ctx.db = db
+    ctx.cards = cards
     ctx.topdeck = topdeck
     ctx.scryfall = scryfall
     ctx.catalog = catalog

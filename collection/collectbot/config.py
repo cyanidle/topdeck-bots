@@ -7,20 +7,29 @@ from topbot.config import load_env_file
 
 from . import REPO_ROOT
 
-DEFAULT_SET_CODES = REPO_ROOT / "cards" / "data" / "set-codes.txt"
-DEFAULT_PHASH_INDEX = REPO_ROOT / "cards" / "data" / "scryfall" / "phash.tsv"
+TEXT_KEYS = {
+    "bot_token": "BOT_TOKEN",
+    "user_agent": "USER_AGENT",
+    "cards_api_url": "CARDS_API_URL",
+    "cards_api_token": "CARDS_API_TOKEN",
+    "cards_db_path": "CARDS_DB_PATH",
+    "scryfall_base": "SCRYFALL_BASE",
+    "log_level": "LOG_LEVEL",
+    "log_format": "LOG_FORMAT",
+    "log_file": "LOG_FILE",
+}
 
 
 @dataclass
 class Settings:
     bot_token: str = ""
     telegram_proxy: str = "http://127.0.0.1:1081"
-    scryfall_proxy: str = "http://127.0.0.1:1081"
+    cards_api_url: str = ""
+    cards_api_token: str = ""
+    cards_db_path: str = str(REPO_ROOT / "api" / "data" / "cards.sqlite3")
     scryfall_enabled: bool = True
     scryfall_base: str = "https://api.scryfall.com"
-    db_path: str = "../auctions/data/topbot.sqlite3"
-    set_codes_path: str = str(DEFAULT_SET_CODES)
-    phash_index_path: str = str(DEFAULT_PHASH_INDEX)
+    scryfall_proxy: str = "http://127.0.0.1:1081"
     user_agent: str = "collectbot/0.1 (+contact)"
     media_max_mb: int = 20
     scan_stride: int = 2
@@ -33,10 +42,7 @@ class Settings:
         raw = load_env_file(env_file)
         raw.update(os.environ if environ is None else environ)
         settings = cls()
-        for name in ("bot_token", "scryfall_base", "db_path", "set_codes_path",
-                     "phash_index_path", "user_agent", "log_level", "log_format",
-                     "log_file"):
-            key = name.upper()
+        for name, key in TEXT_KEYS.items():
             if raw.get(key):
                 setattr(settings, name, raw[key])
         for name in ("telegram_proxy", "scryfall_proxy"):
@@ -53,8 +59,16 @@ class Settings:
                 raise ValueError(f"SCAN_STRIDE must be >= 1, got {settings.scan_stride}")
         return settings
 
+    @property
+    def remote(self) -> bool:
+        return bool(self.cards_api_url)
+
+    def source(self) -> str:
+        return self.cards_api_url or f"local {self.cards_db_path}"
+
     def redacted(self) -> dict[str, object]:
         shown = dict(self.__dict__)
-        if shown.get("bot_token"):
-            shown["bot_token"] = "***"
+        for name in ("bot_token", "cards_api_token"):
+            if shown.get(name):
+                shown[name] = "***"
         return shown

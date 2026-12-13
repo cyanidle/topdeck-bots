@@ -8,16 +8,13 @@ from aiohttp import ClientSession
 
 from aiogram import Dispatcher
 
-from topbot.catalog import CardCatalog
+from cardsapi.client import http_client, local_client
 from topbot.clients.scryfall import ScryfallClient
 from topbot.logs import setup_logging
 
-from .bot import (create_bot, init_context, match_scan_loop, router,
+from .bot import (UserSync, create_bot, init_context, match_scan_loop, router,
                   setup_bot_commands)
 from .config import Settings
-from .db import CollectDatabase
-from .resolver import PrintResolver
-from .scanner import load_set_codes
 
 
 async def main() -> None:
@@ -26,23 +23,23 @@ async def main() -> None:
     log = logging.getLogger("collectbot")
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is empty: fill .env")
-    set_codes = load_set_codes(settings.set_codes_path)
-    log.info("starting collectbot", extra={
-        **settings.redacted(),
-        "set_codes": len(set_codes),
-    })
+    if settings.remote and not settings.cards_api_token:
+        raise SystemExit("CARDS_API_TOKEN is empty: fill .env")
+    log.info("starting collectbot", extra={**settings.redacted(), "cards": settings.source()})
 
-    db = CollectDatabase(settings.db_path)
     session = ClientSession()
-    scryfall = (ScryfallClient(session, base=settings.scryfall_base,
-                               user_agent=settings.user_agent,
-                               proxy=settings.scryfall_proxy)
-                if settings.scryfall_enabled else None)
-    resolver = PrintResolver(db, scryfall)
-    catalog = CardCatalog(db, scryfall)
+    if settings.remote:
+        cards = http_client(settings.cards_api_url, settings.cards_api_token, session)
+    else:
+        scryfall = (ScryfallClient(session, base=settings.scryfall_base,
+                                   user_agent=settings.user_agent,
+                                   proxy=settings.scryfall_proxy or None)
+                    if settings.scryfall_enabled else None)
+        cards = local_client(settings.cards_db_path, scryfall=scryfall)
     bot = create_bot(settings)
-    init_context(settings, db, resolver, set_codes, bot, catalog)
+    init_context(settings, cards, bot)
     dispatcher = Dispatcher()
+    dispatcher.update.outer_middleware(UserSync())
     dispatcher.include_router(router)
 
     tasks = [asyncio.create_task(match_scan_loop(), name="match-scan")]
@@ -60,9 +57,9 @@ async def main() -> None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         await bot.session.close()
+        await cards.aclose()
         with contextlib.suppress(Exception):
             await session.close()
-        db.close()
         log.info("collectbot stopped")
 
 

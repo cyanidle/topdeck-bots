@@ -40,6 +40,10 @@ class Settings:
     web_bind: str = "127.0.0.1"
     web_port: int = 8080
     db_path: str = "./data/topbot.sqlite3"
+    cards_api_url: str = ""
+    cards_api_token: str = ""
+    cards_sync_interval_s: int = 120
+    cards_sync_catalog_s: int = 6 * 3600
     user_agent: str = "topbot/0.1 (+contact)"
     poll_interval_s: int = 60
     prices_interval_s: int = 900
@@ -56,10 +60,11 @@ class Settings:
         raw.update(os.environ if environ is None else environ)
         settings = cls()
         for name in ("bot_token", "scryfall_base", "topdeck_base",
-                     "web_bind", "db_path", "user_agent", "log_level", "log_format", "log_file"):
+                     "web_bind", "db_path", "user_agent", "log_level", "log_format", "log_file",
+                     "cards_api_url", "cards_api_token"):
             key = name.upper()
-            if raw.get(key):
-                setattr(settings, name, raw[key])
+            if raw.get(key) or key in raw:
+                setattr(settings, name, raw[key].strip())
         for name in ("telegram_proxy", "scryfall_proxy"):
             key = name.upper()
             if key in raw:
@@ -72,7 +77,8 @@ class Settings:
             )
         if raw.get("SCRYFALL_ENABLED"):
             settings.scryfall_enabled = raw["SCRYFALL_ENABLED"] not in ("0", "false", "no")
-        for name in ("web_port", "poll_interval_s", "prices_interval_s", "backup_interval_s"):
+        for name in ("web_port", "poll_interval_s", "prices_interval_s", "backup_interval_s",
+                     "cards_sync_interval_s", "cards_sync_catalog_s"):
             key = name.upper()
             if raw.get(key):
                 setattr(settings, name, int(raw[key]))

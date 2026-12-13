@@ -57,38 +57,35 @@ Telegram-бот: пользователь присылает карты — фо
   (контакты не раскрываются). «Не интересно (N)» скрывает матчи с этим
   трейдером; вернуть скрытые можно из `/matches`.
 
-## Общая БД с ботом аукционов
+## Общая карточная БД — через API
 
-`DB_PATH` по умолчанию — `../auctions/data/topbot.sqlite3`, то есть оба бота
-работают с одним файлом SQLite (WAL): одни `users`, один `watchlist` (вишлист),
-общий каталог `cards` / `card_names`. Добавление хотелки в трейд-боте сбрасывает
-кэш матчей лотов (`invalidate_lot_matches`), поэтому аукцион-бот сразу видит
-новую карту на торгах. Трейд-таблицы (`sale_cards`, `trade_users`,
-`trade_ignores`, `trade_match_pushes`, `trade_contacts`, `trade_relays`) лежат
-в том же файле.
+Карточные данные живут в отдельном сервисе [`api/`](../api/): каталог `cards` /
+`card_names`, вишлист (`watchlist` = вишлист аукцион-бота), коллекция, «продаю»,
+печати Scryfall, трейд-таблицы и распознавание медиа. Бот ходит туда по HTTP:
 
-Если до перехода бот писал в `data/collection.sqlite3`, коллекцию переносят один
-раз (схемы совпадают):
-
-```python
-from collectbot.db import CollectDatabase
-db = CollectDatabase("../auctions/data/topbot.sqlite3")
-db.conn.execute("ATTACH DATABASE 'data/collection.sqlite3' AS old")
-for table in ("users", "collection_cards", "prints_cache"):
-    db.conn.execute(f"INSERT OR IGNORE INTO {table} SELECT * FROM old.{table}")
-db.conn.execute("DETACH DATABASE old")
-db.close()
+```bash
+CARDS_API_URL=https://mtg.hardgrizz.art
+CARDS_API_TOKEN=<CARDS_TOKEN из api/.env>
 ```
+
+Что это даёт: VPS не считает видео (скан уходит в API), карточная БД одна на всех
+(включая будущий сайт коллекции), а локальная БД бота больше не нужна вовсе.
+Добавление хотелки сразу меняет общий `watchlist`, и аукцион-бот пересчитывает
+матчи лотов по своему зеркалу.
+
+Пустой `CARDS_API_URL` — локальный режим для разработки: своя карточная БД
+(`CARDS_DB_PATH`, по умолчанию `../api/data/cards.sqlite3`) и локальный движок
+`cards/`; интерфейс тот же (`cardsapi.client.LocalCardsClient`).
 
 ## Запуск
 
 ```bash
-cp .env.example .env       # вписать BOT_TOKEN
+cp .env.example .env       # BOT_TOKEN + CARDS_API_URL/CARDS_API_TOKEN
 ./collection.sh            # venv берётся из ../auctions/.venv (COLLECTION_VENV для своего)
 ```
 
 Тесты: `../auctions/.venv/bin/python -m unittest discover -s tests -t .` из папки
-`collection/`. Данные: общая БД `../auctions/data/topbot.sqlite3`.
+`collection/`.
 
 ## Логи
 
@@ -110,42 +107,36 @@ cp .env.example .env       # вписать BOT_TOKEN
 ```
 collectbot/
   config.py    — .env → Settings (общий load_env_file из topbot)
-  db.py        — CollectDatabase(topbot.Database): collection_cards, prints_cache,
-                 sale_cards, trade_* поверх схемы топбота; запросы матчей
-                 (watchlist ↔ sale_cards по name_norm)
-  scanner.py   — ctypes-биндинг cardscan: фото/видео → JSON-отчёт → ScanCard
-  resolver.py  — печать «сет:номер» → имя карты: кэш prints_cache, потом Scryfall
-                 /cards/collection (батчами ≤75), негативный кэш на 7 дней
+  scanner.py   — отчёт API → ScanCard (движок распознавания живёт в api/)
   matches.py   — тексты матчей, prefill-ссылка в личку, подписи записей
   imports.py   — сессия импорта: парсинг списка строками, элементы с лучшими
                  догадками, текст и кнопки «уточнить/убрать/куда добавить»
   bot.py       — aiogram: команды, списки со страницами, импорт, матчи, релей,
-                 медиа-хендлеры
+                 медиа-хендлеры; все данные — через `ctx.cards`
 ```
 
 Шаринг с соседями по репо — сознательно максимальный:
 
 * **интерпретатор и пакеты** — `auctions/.venv` (aiogram, aiohttp уже там);
-* **`topbot`** — `Database`/`ensure_user`/`watchlist`/`upsert_card`,
-  `CardCatalog` (подсказки по общему `card_names`), `ScryfallClient`, `Card`,
-  `plural`, `normalize`, `setup_logging`, `load_env_file`;
-* **`cardscan`** — ctypes-биндинг движка `cards/` (пути добавляются в
-  `collectbot/__init__.py`, работает из любого cwd).
+* **`cardsapi`** — клиент карточного API (`HttpCardsClient`), DTO и
+  `normalize_identity`/`normalize_number`; `LocalCardsClient` даёт тот же
+  интерфейс в процессе, на нём же идут тесты;
+* **`topbot`** — `plural`, `normalize`, `Card`, `setup_logging`, `load_env_file`.
 
 Пользовательские медиа — временные: файл скачивается в `TemporaryDirectory`
-и удаляется сразу после скана, в базе остаются только идентичности.
+и сразу уходит в API на распознавание; в БД остаются только идентичности.
 
 ## Ограничения
 
-* Распознавание — OCR строки коллекционера + канал картинок по индексу Scryfall
-  (`PHASH_INDEX_PATH` в `.env`, по умолчанию `../cards/data/scryfall/phash.tsv`;
-  отсутствующий файл не ошибка — скан идёт без канала картинок). Благодаря sidecar
-  `.orb` рядом с индексом 1.9 ГБ кэша эталонных jpg боту не нужны: движок читает
-  предвычисленные ORB-признаки прямо из сайдкара. Карта в блистере/с бликом честно
-  уходит в `unknown`.
-* Скан видео — минуты на длинный ролик (`SCAN_STRIDE=2` в `.env` прореживает
-  детектор на треть без потери качества — замер на эталонном 30-сек видео:
-  195с → 137с, те же карты);
+* Распознавание — OCR строки коллекционера + канал картинок по индексу Scryfall;
+  это делает API на своей стороне (`SCAN_STRIDE`, `PHASH_INDEX_PATH` — уже в
+  `api/.env`). Благодаря sidecar `.orb` рядом с индексом 1.9 ГБ кэша эталонных
+  jpg движку не нужны: он читает предвычисленные ORB-признаки прямо из сайдкара.
+  Карта в блистере/с бликом честно уходит в `unknown`.
+* Скан видео — минуты на длинный ролик (движок на API; `SCAN_STRIDE=2`
+  прореживает детектор на треть без потери качества — замер на эталонном
+  30-сек видео: 195с → 137с, те же карты). Бот только загружает файл и ждёт
+  ответ, HTTP-таймаут скана — час.
 * Фото раскладки: движок находит карты контуром (полностью видимые) и линиями
   (карты, у которых сосед съел край), а размер карты берёт из повторяющихся длин
   линий. Верхние карты пачек читаются, нижние (видна только полоска) — нет:
