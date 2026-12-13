@@ -40,12 +40,15 @@ class CardsApi:
             self._scanner_error = "scan is disabled (SCAN_ENABLED=0)"
             raise ScannerUnavailable(self._scanner_error)
         try:
-            from cardscan import analyze
+            from cardscan import analyze, library_path
+
+            library = library_path()
         except Exception as exc:
-            self._scanner_error = f"cardscan is not importable: {exc!r}"
+            self._scanner_error = f"cardscan is not available: {exc}"
             log.warning("scanner unavailable", extra={"error": self._scanner_error})
             raise ScannerUnavailable(self._scanner_error) from exc
         self._scanner = analyze
+        log.info("scanner ready", extra={"library": str(library)})
         return self._scanner
 
     def scan_set_codes(self) -> list[str]:
