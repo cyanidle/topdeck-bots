@@ -5,7 +5,11 @@
 Карточный API (`cardsapi`, FastAPI) на отдельном домашнем сервере (адрес — вне
 репо, в `~/.ssh/config`): карточная БД, Scryfall-резолв печатей,
 коллекция/продажа/вишлист, матчи трейд-бота, пользователи и распознавание медиа.
-Публикуется как `https://mtg.hardgrizz.art` (Apache reverse proxy на `127.0.0.1:8090`).
+Публикуется как `https://mtg.hardgrizz.art/api` (Apache reverse proxy на
+`127.0.0.1:8090`), для TG-ботов — `/api/bots`: тот же процесс и токен, префикс
+срезается vhost'ом и обёрткой `MountPrefix` в `app.py` (маршруты объявлены один
+раз). Карточная БД живёт только здесь (`api/data/cards.sqlite3`), часовые копии
+кладёт `cards-backup.timer` в `/data/backups/topdeck-bots/api/`.
 
 ## Запуск и проверки
 

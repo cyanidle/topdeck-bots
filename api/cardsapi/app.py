@@ -23,8 +23,27 @@ from .service import CardsApi, ScannerUnavailable
 
 CATALOG_PERIOD_S = 6 * 3600
 SCAN_MAX_BYTES = 256 * 1024 * 1024
+# Сервис публикуется под /api, для TG-ботов — /api/bots: префикс срезается здесь,
+# поэтому маршруты объявлены один раз, а vhost может проксировать и корень.
+MOUNT_PREFIXES = ("/api/bots", "/api")
 
 log = logging.getLogger(__name__)
+
+
+class MountPrefix:
+    def __init__(self, app, prefixes: tuple[str, ...]):
+        self.app = app
+        self.prefixes = prefixes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            path = scope["path"]
+            for prefix in self.prefixes:
+                if path == prefix or path.startswith(prefix + "/"):
+                    scope = dict(scope, path=path[len(prefix):] or "/",
+                                 root_path=scope.get("root_path", "") + prefix)
+                    break
+        await self.app(scope, receive, send)
 
 
 def _auth(token: str):
@@ -307,4 +326,4 @@ def create_app(api: CardsApi, settings: Settings) -> FastAPI:
 def build_app(settings: Settings, db: CardsDatabase | None = None, scryfall=None) -> FastAPI:
     db = db or CardsDatabase(settings.db_path)
     api = CardsApi(db, settings, scryfall)
-    return create_app(api, settings)
+    return MountPrefix(create_app(api, settings), MOUNT_PREFIXES)

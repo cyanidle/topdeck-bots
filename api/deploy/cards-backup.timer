@@ -1,0 +1,11 @@
+[Unit]
+Description=Часовой бэкап карточной БД API (cards.sqlite3)
+
+[Timer]
+OnCalendar=*-*-* *:10:00
+AccuracySec=1min
+Persistent=true
+Unit=cards-backup.service
+
+[Install]
+WantedBy=timers.target

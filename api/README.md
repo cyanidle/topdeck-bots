@@ -7,7 +7,8 @@
 видео.
 
 Публикуется на отдельном домашнем сервере (адрес и ssh-алиас — вне репо) как
-**https://mtg.hardgrizz.art** через Apache (reverse proxy на `127.0.0.1:8090`);
+**https://mtg.hardgrizz.art/api**, для TG-ботов — **https://mtg.hardgrizz.art/api/bots**
+(тот же процесс и токен) через Apache (reverse proxy на `127.0.0.1:8090`);
 DNS — запись `A mtg` в зоне `hardgrizz.art` (Cloudflare, dns-only), TLS —
 существующий wildcard `*.hardgrizz.art`.
 
@@ -78,16 +79,28 @@ cd api && ./deploy/install.sh          # юнит mtgapi.service + vhost (sudo) 
 
 `install.sh` создаёт `.env` (и генерирует `CARDS_TOKEN`), ставит
 user-юнит `mtgapi.service`, кладёт `deploy/apache/mtg.conf` в
-`/etc/apache2/sites-available`, включает сайт и перезагружает Apache.
+`/etc/apache2/sites-available`, включает сайт и перезагружает Apache. При
+наличии `/data` ставит ещё `cards-backup.timer` — часовой бэкап
+`api/data/cards.sqlite3` в `/data/backups/topdeck-bots/api/` (`--keep 48`).
+
+OCR движка берёт `eng.traineddata` из системного tessdata (`tesseract-ocr-eng`);
+если пакета нет, файл кладут в `~/.local/share/tessdata` — юнит уже передаёт
+`TESSDATA_PREFIX=%h/.local/share/tessdata`.
 
 Проверки:
 
 ```bash
 systemctl --user is-active mtgapi.service
 curl -sS http://127.0.0.1:8090/healthz
-curl -sS https://mtg.hardgrizz.art/healthz
+curl -sS https://mtg.hardgrizz.art/api/healthz
+curl -sS https://mtg.hardgrizz.art/api/bots/healthz          # путь, которым ходят боты
 journalctl --user -u mtgapi -n 50 --no-pager
 ```
+
+Префикс срезается в двух местах, и это не конфликтует: vhost проксирует
+`/api/bots/` и `/api/` на корень приложения (сам префикс до него не доходит), а
+обёртка `MountPrefix` в `cardsapi/app.py` срезает те же префиксы, если запрос
+пришёл целиком — поэтому эндпоинты доступны даже с ещё не обновлённым vhost.
 
 ## Переезд данных с общей БД ботов
 
@@ -106,9 +119,11 @@ cd api
 `watchlist`, `users`), чтобы матчинг и уведомления работали сразу. Ревизии
 синка проставляются так, что первый `sync` бота ничего не инвалидирует.
 
-Дальше на ботах в `.env`: `CARDS_API_URL` (публичный адрес API) и
+Дальше на ботах в `.env`: `CARDS_API_URL=https://mtg.hardgrizz.art/api/bots` и
 `CARDS_API_TOKEN` (значение `CARDS_TOKEN` из `api/.env`), у аукцион-бота
-`DB_PATH` указывает на разделённую `auction.sqlite3`.
+`DB_PATH` указывает на разделённую `auction.sqlite3`. Оба бота на боевом хосте
+поднимает один user-юнит `topdeck-bots.service`
+(`auctions/deploy/run_bots.sh` → `topbot.sh` + `collection.sh`).
 
 ## Тесты
 

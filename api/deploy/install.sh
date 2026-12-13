@@ -27,6 +27,15 @@ install -m 644 deploy/mtgapi.service "$HOME/.config/systemd/user/mtgapi.service"
 systemctl --user daemon-reload
 systemctl --user enable --now mtgapi.service
 
+if [[ -d /data ]]; then
+  echo "== юниты часового бэкапа карточной БД"
+  install -m 644 deploy/cards-backup.service deploy/cards-backup.timer "$HOME/.config/systemd/user/"
+  systemctl --user daemon-reload
+  systemctl --user enable --now cards-backup.timer
+else
+  echo "нет /data: часовой бэкап cards-backup.timer не ставится"
+fi
+
 echo "== vhost Apache"
 sudo install -m 644 deploy/apache/mtg.conf /etc/apache2/sites-available/mtg.conf
 sudo a2ensite mtg >/dev/null
@@ -44,8 +53,9 @@ cat <<'TEXT'
 
 Готово. Дальше на ботах в их .env:
 
-  CARDS_API_URL=https://mtg.hardgrizz.art
+  CARDS_API_URL=https://mtg.hardgrizz.art/api/bots
   CARDS_API_TOKEN=<значение CARDS_TOKEN из api/.env>
 
+Сам API опубликован под https://mtg.hardgrizz.art/api (корень домена закрыт).
 Токен: см. api/.env на этом сервере (в логи и git не попадает).
 TEXT

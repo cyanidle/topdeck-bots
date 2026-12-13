@@ -1,0 +1,11 @@
+[Unit]
+Description=Часовой бэкап карточной БД API в /data/backups/topdeck-bots/api (храним 48 копий)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/topdeck-bots
+ExecStartPre=-/bin/mkdir -p /data/backups/topdeck-bots/api
+ExecStart=%h/topdeck-bots/auctions/.venv/bin/python auctions/tools/backup_db.py --db api/data/cards.sqlite3 --out /data/backups/topdeck-bots/api --keep 48
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

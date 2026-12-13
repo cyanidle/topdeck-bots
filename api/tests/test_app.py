@@ -73,6 +73,22 @@ class ApiHttpTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await public.aclose()
 
+    async def test_mount_prefixes(self):
+        for prefix in ("/api/bots", "/api"):
+            client = HttpCardsClient(self.server.url + prefix, TOKEN)
+            try:
+                self.assertEqual((await client.health())["status"], "ok")
+                self.assertEqual((await client._call("GET", "/v1/version"))["api"], "cardsapi")
+                anonymous = HttpCardsClient(self.server.url + prefix, "wrong")
+                try:
+                    with self.assertRaises(CardsError) as caught:
+                        await anonymous.ensure_user(1)
+                finally:
+                    await anonymous.aclose()
+                self.assertEqual(caught.exception.status, 401)
+            finally:
+                await client.aclose()
+
     async def test_requests_need_token(self):
         anonymous = HttpCardsClient(self.server.url, "wrong")
         try:

@@ -8,6 +8,9 @@ Type=simple
 WorkingDirectory=%h/topdeck-bots/api
 ExecStart=%h/topdeck-bots/api/api.sh
 Environment=PYTHONUNBUFFERED=1
+# OCR движка cards/: если пакет tesseract-ocr-eng не установлен, eng.traineddata
+# кладут сюда (без sudo). Каталог пуст — движок берёт системный tessdata.
+Environment=TESSDATA_PREFIX=%h/.local/share/tessdata
 Restart=on-failure
 RestartSec=10
 KillSignal=SIGTERM
