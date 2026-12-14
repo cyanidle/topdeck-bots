@@ -68,6 +68,21 @@ class FakeTopdeck:
         return self.offers, truncated
 
 
+class FailingCards:
+    async def ensure_user(self, user_id: int, username: str | None = None,
+                          first_name: str | None = None):
+        raise RuntimeError("cards api 0: TimeoutError()")
+
+
+class RecordingCards:
+    def __init__(self) -> None:
+        self.registered: list[int] = []
+
+    async def ensure_user(self, user_id: int, username: str | None = None,
+                          first_name: str | None = None) -> None:
+        self.registered.append(user_id)
+
+
 def make_offer(eng_name: str, rus_name: str | None = None, **overrides) -> Offer:
     fields = dict(eng_name=eng_name, rus_name=rus_name, name=eng_name, source="topdeck", seller_name="seller",
                   seller_id=1, city="Москва", cost=100, qty=1, url="https://topdeck.ru/offer", line="",
@@ -908,6 +923,7 @@ class StartDeepLinkTest(unittest.IsolatedAsyncioTestCase):
         self.bot.ctx.db = None
         self.bot.ctx.topdeck = None
         self.bot.ctx.catalog = None
+        self.bot.ctx.cards = None
         self.db.close()
 
     def _message(self, text: str, delete_error: Exception | None = None):
@@ -963,6 +979,32 @@ class StartDeepLinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.db.watchlist(42)), 1)
         self.assertEqual(self.deleted, [])
 
+    async def test_welcome_survives_unreachable_cards_api(self):
+        self.bot.ctx.cards = FailingCards()
+        with self.assertLogs("topbot.bot", level="WARNING") as logs:
+            await self.bot.cmd_start(self._message("/start"))
+        self.assertTrue(any("Этот бот хранит" in text for text in self.sent))
+        self.assertTrue(any("cards api user registration failed" in line for line in logs.output))
+
+    async def test_welcome_goes_out_before_the_cards_api_call(self):
+        order: list[str] = []
+
+        class OrderedCards:
+            async def ensure_user(self, user_id, username=None, first_name=None):
+                order.append("api")
+
+        self.bot.ctx.cards = OrderedCards()
+        message = self._message("/start")
+        answer = message.answer
+
+        async def record(answer_text, **kwargs):
+            order.append("answer")
+            await answer(answer_text, **kwargs)
+
+        message.answer = record
+        await self.bot.cmd_start(message)
+        self.assertEqual(order, ["answer", "api"])
+
 
 @unittest.skipUnless(HAS_AIOGRAM, "aiogram is not installed")
 class IgnoreLotButtonTest(unittest.IsolatedAsyncioTestCase):
@@ -981,6 +1023,7 @@ class IgnoreLotButtonTest(unittest.IsolatedAsyncioTestCase):
         bot_module.ctx.db = self.db
 
     def tearDown(self) -> None:
+        self.bot.ctx.cards = None
         self.db.close()
 
     def _callback(self, data: str):
@@ -1024,12 +1067,89 @@ class IgnoreLotButtonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.ignored_lot_ids(777), {5})
         self.assertEqual(self.db.get_user(777).username, "friend")
 
+    async def test_ignore_is_saved_when_the_cards_api_is_down(self):
+        self.bot.ctx.cards = FailingCards()
+        callback = self._callback("skip:5")
+        with self.assertLogs("topbot.bot", level="WARNING") as logs:
+            await self.bot.cb_skip(callback)
+        self.assertEqual(self.db.ignored_lot_ids(42), {5})
+        self.assertEqual(callback.answers, ["Больше не показываю этот лот"])
+        self.assertEqual(callback.edits, [None])
+        self.assertTrue(any("cards api user registration failed" in line for line in logs.output))
+
+    async def test_skip_registers_the_user_in_the_cards_api(self):
+        cards = RecordingCards()
+        self.bot.ctx.cards = cards
+        await self.bot.cb_skip(self._callback("skip:5"))
+        self.assertEqual(cards.registered, [42])
+
     def test_notification_buttons_become_inline_keyboard(self):
         markup = self.bot._buttons_markup([("🚫 Не интересно", "skip:5")])
         self.assertEqual(len(markup.inline_keyboard), 1)
         self.assertEqual(markup.inline_keyboard[0][0].text, "🚫 Не интересно")
         self.assertEqual(markup.inline_keyboard[0][0].callback_data, "skip:5")
         self.assertIsNone(self.bot._buttons_markup(None))
+
+
+@unittest.skipUnless(HAS_AIOGRAM, "aiogram is not installed")
+class CardsApiDownNoticeTest(unittest.IsolatedAsyncioTestCase):
+    def _update(self, **fields):
+        return type("U", (), {"update_id": 7, "callback_query": None, "message": None, **fields})()
+
+    async def test_callback_gets_a_notice(self):
+        from topbot import bot as bot_module
+
+        answered: list[str | None] = []
+
+        class FakeCallback:
+            async def answer(self, text=None, **kwargs):
+                answered.append(text)
+
+        await bot_module._report_cards_api_down(self._update(callback_query=FakeCallback()))
+        self.assertEqual(answered, [bot_module.CARDS_DOWN_TEXT])
+
+    async def test_message_gets_a_notice(self):
+        from topbot import bot as bot_module
+
+        sent: list[str] = []
+
+        class FakeMessage:
+            async def answer(self, text, **kwargs):
+                sent.append(text)
+
+        await bot_module._report_cards_api_down(self._update(message=FakeMessage()))
+        self.assertEqual(sent, [bot_module.CARDS_DOWN_TEXT])
+
+    async def test_error_handler_explains_the_cards_api_outage(self):
+        from cardsapi.client import CardsError
+        from topbot import bot as bot_module
+
+        sent: list[str] = []
+
+        class FakeMessage:
+            async def answer(self, text, **kwargs):
+                sent.append(text)
+
+        event = type("E", (), {"update": self._update(message=FakeMessage()),
+                              "exception": CardsError(0, "cards api 0: TimeoutError()")})()
+        with self.assertLogs("topbot.bot", level="ERROR"):
+            await bot_module.on_error(event)
+        self.assertEqual(sent, [bot_module.CARDS_DOWN_TEXT])
+
+    async def test_other_errors_stay_silent(self):
+        from topbot import bot as bot_module
+
+        sent: list[str] = []
+
+        class FakeMessage:
+            async def answer(self, text, **kwargs):
+                sent.append(text)
+
+        event = type("E", (), {"update": self._update(message=FakeMessage()),
+                              "exception": RuntimeError("boom")})()
+        with self.assertLogs("topbot.bot", level="ERROR"):
+            await bot_module.on_error(event)
+        self.assertEqual(sent, [])
 
 
 @unittest.skipUnless(HAS_AIOGRAM, "aiogram is not installed")

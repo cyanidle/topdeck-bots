@@ -16,6 +16,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            KeyboardButton, Message, ReplyKeyboardMarkup)
 from aiohttp import ClientError
+from cardsapi.client import CardsError
 
 from .broadcast import broadcast, broadcast_text
 from .cards_api import CardsClient, LocalCardsApi
@@ -147,6 +148,14 @@ def _database() -> Database:
     return ctx.db
 
 
+async def _register_user(user_id: int, username: str | None = None,
+                         first_name: str | None = None) -> None:
+    try:
+        await ctx.cards.ensure_user(user_id, username, first_name)
+    except Exception:
+        log.warning("cards api user registration failed", extra={"user_id": user_id}, exc_info=True)
+
+
 async def _add_card(user_id: int, name: str, card: Card | None = None) -> tuple[bool, str]:
     return await ctx.cards.add_wish(user_id, name, card)
 
@@ -267,11 +276,18 @@ async def _hide_start_message(message: Message) -> None:
                                                          "error": repr(exc)})
 
 
-async def _handle_deep_link(message: Message, payload: str) -> bool:
+def _deep_link_card(payload: str) -> tuple[str, int] | None:
     kind, _, raw_id = payload.partition("_")
     if kind not in ("price", "rm") or not raw_id.isdigit():
+        return None
+    return kind, int(raw_id)
+
+
+async def _handle_deep_link(message: Message, payload: str) -> bool:
+    link = _deep_link_card(payload)
+    if link is None:
         return False
-    card_id = int(raw_id)
+    kind, card_id = link
     if kind == "rm":
         removed = await ctx.cards.remove_wish(message.from_user.id, card_id)
         log.info("card removed via deep link", extra={"user_id": message.from_user.id, "card_id": card_id,
@@ -286,25 +302,26 @@ async def _handle_deep_link(message: Message, payload: str) -> bool:
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     user = message.from_user
-    await ctx.cards.ensure_user(user.id, user.username, user.first_name)
-    if await _handle_deep_link(message, (message.text or "").partition(" ")[2].strip()):
+    payload = (message.text or "").partition(" ")[2].strip()
+    if _deep_link_card(payload) is None:
+        await message.answer(
+            "Этот бот хранит ваш список карт и следит за аукционами на topdeck.ru: как только по карте "
+            "из списка появляется лот и время подходит к концу, приходит уведомление — за сутки, "
+            "за час, за 15 минут и за 5 минут. Так вы не пропустите ставку.\n"
+            "\n"
+            "Как пользоваться:\n"
+            "1. «➕ Добавить» — введите название карты, можно часть и по-русски, и выберите из подсказок.\n"
+            "2. «📋 Список» — ваши карты: сколько сейчас лотов, минимальная цена, ссылка на ближайший "
+            "аукцион и ссылки «цены» (сколько карта стоит у магазинов и продавцов) и «удалить».\n"
+            "3. «⚙️ Настройки» — какие уведомления присылать (окна 1д/1ч/15м/5м); пауза — /mute.\n"
+            "\n"
+            "Если кнопки внизу спрятались, пока вы печатали, вернуть их можно командой /menu. "
+            "Подробнее — /help.",
+            reply_markup=main_menu(),
+        )
+    await _register_user(user.id, user.username, user.first_name)
+    if await _handle_deep_link(message, payload):
         await _hide_start_message(message)
-        return
-    await message.answer(
-        "Этот бот хранит ваш список карт и следит за аукционами на topdeck.ru: как только по карте "
-        "из списка появляется лот и время подходит к концу, приходит уведомление — за сутки, "
-        "за час, за 15 минут и за 5 минут. Так вы не пропустите ставку.\n"
-        "\n"
-        "Как пользоваться:\n"
-        "1. «➕ Добавить» — введите название карты, можно часть и по-русски, и выберите из подсказок.\n"
-        "2. «📋 Список» — ваши карты: сколько сейчас лотов, минимальная цена, ссылка на ближайший "
-        "аукцион и ссылки «цены» (сколько карта стоит у магазинов и продавцов) и «удалить».\n"
-        "3. «⚙️ Настройки» — какие уведомления присылать (окна 1д/1ч/15м/5м); пауза — /mute.\n"
-        "\n"
-        "Если кнопки внизу спрятались, пока вы печатали, вернуть их можно командой /menu. "
-        "Подробнее — /help.",
-        reply_markup=main_menu(),
-    )
 
 
 @router.message(Command("add"))
@@ -338,6 +355,21 @@ async def _answer(callback: CallbackQuery, text: str | None = None) -> None:
     except TelegramBadRequest:
         log.info("callback answer rejected", extra={"user_id": callback.from_user.id,
                                                     "data": callback.data})
+
+
+CARDS_DOWN_TEXT = "Карточный сервис сейчас недоступен — повторите через минуту."
+
+
+async def _report_cards_api_down(update) -> None:
+    if update.callback_query is not None:
+        await _answer(update.callback_query, CARDS_DOWN_TEXT)
+        return
+    if update.message is None:
+        return
+    try:
+        await update.message.answer(CARDS_DOWN_TEXT)
+    except TelegramAPIError as exc:
+        log.info("cards down notice failed", extra={"error": repr(exc)})
 
 
 async def _replace_with_text(callback: CallbackQuery, text: str) -> None:
@@ -512,16 +544,18 @@ async def cb_remove(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("skip:"))
 async def cb_skip(callback: CallbackQuery) -> None:
     db = _database()
-    await ctx.cards.ensure_user(callback.from_user.id, callback.from_user.username)
+    user = callback.from_user
     lot_id = int(callback.data.split(":", 1)[1])
-    added = db.ignore_lot(callback.from_user.id, lot_id)
-    log.info("lot ignored", extra={"user_id": callback.from_user.id, "lot_id": lot_id, "new": added})
+    db.ensure_user(user.id, user.username)
+    added = db.ignore_lot(user.id, lot_id)
+    log.info("lot ignored", extra={"user_id": user.id, "lot_id": lot_id, "new": added})
     await _answer(callback, "Больше не показываю этот лот" if added else "Этот лот уже скрыт")
     if callback.message:
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
         except TelegramAPIError as exc:
             log.info("ignore buttons are not removable", extra={"error": repr(exc)})
+    await _register_user(user.id, user.username)
 
 
 @router.message(Command("remove"))
@@ -820,6 +854,8 @@ async def on_free_text(message: Message, state: FSMContext) -> None:
 async def on_error(event) -> None:
     log.error("handler failed", extra={"update_id": getattr(event.update, "update_id", None)},
               exc_info=event.exception)
+    if isinstance(event.exception, CardsError):
+        await _report_cards_api_down(event.update)
 
 
 class UpdateLog(BaseMiddleware):
