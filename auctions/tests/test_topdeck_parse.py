@@ -172,8 +172,9 @@ class ParseFinishedTest(unittest.TestCase):
 
 class FetchRetryTest(unittest.IsolatedAsyncioTestCase):
     class Response:
-        def __init__(self, status: int, text: str = "") -> None:
+        def __init__(self, status: int, text: str = "", headers: dict[str, str] | None = None) -> None:
             self.status = status
+            self.headers = headers or {}
             self._text = text
 
         async def text(self) -> str:
@@ -236,6 +237,25 @@ class FetchRetryTest(unittest.IsolatedAsyncioTestCase):
         client = TopdeckClient(session, throttle_s=0)
         with self.assertRaises(TopdeckErrorPage):
             await client.fetch_lot(550678)
+
+    async def test_rate_limit_is_not_retried(self):
+        from topbot.clients.topdeck import TopdeckClient, TopdeckRateLimited
+
+        session = self.Session([self.Response(429, headers={"Retry-After": "120"})])
+        client = TopdeckClient(session, throttle_s=0)
+        with self.assertRaises(TopdeckRateLimited) as caught:
+            await client.fetch_text("/apps/toptrade/auctions", retries=2)
+        self.assertEqual(caught.exception.retry_after, 120)
+        self.assertEqual(session.calls, 1)
+
+    async def test_rate_limit_without_valid_retry_after(self):
+        from topbot.clients.topdeck import TopdeckClient, TopdeckRateLimited
+
+        session = self.Session([self.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})])
+        client = TopdeckClient(session, throttle_s=0)
+        with self.assertRaises(TopdeckRateLimited) as caught:
+            await client.fetch_text("/apps/toptrade/auctions")
+        self.assertIsNone(caught.exception.retry_after)
 
 
 if __name__ == "__main__":

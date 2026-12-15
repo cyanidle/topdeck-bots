@@ -653,5 +653,115 @@ class MatchVersionTest(unittest.TestCase):
             db.close()
 
 
+class BackoffTest(unittest.TestCase):
+    def test_schedule_grows_to_five_minutes(self):
+        from topbot.poller import backoff_delay
+
+        self.assertEqual([backoff_delay(n) for n in range(0, 8)], [0, 5, 30, 60, 120, 240, 300, 300])
+
+    def test_rate_limit_retry_after_wins_but_is_capped(self):
+        from topbot.clients.topdeck import TopdeckRateLimited
+        from topbot.poller import BACKOFF_MAX_S, backoff_delay
+
+        self.assertEqual(backoff_delay(1, TopdeckRateLimited(90)), 90)
+        self.assertEqual(backoff_delay(3, TopdeckRateLimited(90)), 90)
+        self.assertEqual(backoff_delay(1, TopdeckRateLimited(3600)), BACKOFF_MAX_S)
+        self.assertEqual(backoff_delay(1, None), 5)
+
+
+class PollLoopTest(unittest.TestCase):
+    class StopLoop(Exception):
+        pass
+
+    class Alerter:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.successes: list[PollStats] = []
+
+        async def on_failure(self, error: str) -> None:
+            self.failures.append(error)
+
+        async def on_success(self, stats: PollStats) -> None:
+            self.successes.append(stats)
+
+    def run_loop(self, loop_fn, sleeps: int) -> list[float]:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from topbot import __main__ as runner
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            if len(delays) >= sleeps:
+                raise self.StopLoop
+            await real_sleep(0)
+
+        with patch.object(runner, "asyncio", SimpleNamespace(sleep=fake_sleep)):
+            with self.assertRaises(self.StopLoop):
+                asyncio.run(loop_fn())
+        return delays
+
+    def test_failed_auction_polls_back_off_to_five_minutes(self):
+        from topbot.__main__ import _poll_loop
+        from topbot.config import Settings
+
+        class Poller:
+            async def poll_once(self):
+                raise OSError("connection timeout")
+
+        alerter = self.Alerter()
+        delays = self.run_loop(lambda: _poll_loop(Settings(), Poller(), alerter), sleeps=7)
+        self.assertEqual(delays, [5, 30, 60, 120, 240, 300, 300])
+        self.assertEqual(len(alerter.failures), 7)
+
+    def test_successful_auction_poll_keeps_the_minute(self):
+        from topbot.__main__ import _poll_loop
+        from topbot.config import Settings
+
+        class Poller:
+            async def poll_once(self):
+                return PollStats(lots=400)
+
+        alerter = self.Alerter()
+        delays = self.run_loop(lambda: _poll_loop(Settings(), Poller(), alerter), sleeps=1)
+        self.assertAlmostEqual(delays[0], 60, delta=5)
+        self.assertEqual(len(alerter.successes), 1)
+
+    def test_price_poll_keeps_its_interval_after_a_failure(self):
+        from topbot.__main__ import _prices_loop
+        from topbot.config import Settings
+
+        class Poller:
+            async def poll_once(self):
+                raise OSError("connection timeout")
+
+        delays = self.run_loop(lambda: _prices_loop(Settings(), Poller()), sleeps=2)
+        self.assertEqual(delays, [900, 900])
+
+
+class CompositionRateLimitTest(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limited_lot_page_stops_the_batch(self):
+        from topbot.clients.topdeck import TopdeckRateLimited
+
+        db = Database(":memory:")
+        db.ensure_user(42, "tester")
+        card_id = db.upsert_card("Bayou", "bayou")
+        db.add_to_watchlist(42, card_id)
+        lots = [make_lot(700 + index, f"Полноформатные земли {index}", NOW + 3600) for index in range(3)]
+        errors = {700: TopdeckRateLimited(120)}
+        client = FakeClient(lots, lot_errors=errors)
+        poller = AuctionPoller(db, client, clock=lambda: NOW)
+
+        with self.assertLogs("topbot.poller", level="WARNING") as logs:
+            await poller.poll_once()
+
+        self.assertEqual(client.lot_fetches, [700])
+        self.assertTrue(any("rate limited" in record.getMessage() for record in logs.records))
+        db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

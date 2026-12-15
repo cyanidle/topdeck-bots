@@ -372,6 +372,16 @@ class WatchlistInlinePricesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tarmogoyf", text)
         self.assertTrue(any("card prices fetch failed" in line for line in logs.output))
 
+    async def test_rate_limit_keeps_the_list_and_warns(self):
+        from topbot.clients.topdeck import TopdeckRateLimited
+
+        self._use([], error=TopdeckRateLimited(120))
+        with self.assertLogs("topbot.bot", level="WARNING") as logs:
+            text = await self.bot._watchlist_view(42)
+        self.assertIn("⚠️ цены у продавцов сейчас недоступны", text)
+        self.assertIn("Tarmogoyf", text)
+        self.assertTrue(any("card prices fetch failed" in line for line in logs.output))
+
     async def test_truncated_batch_is_split_in_halves(self):
         for index in range(6):
             card_id = self.db.upsert_card(f"Filler {index}", f"filler {index}")
@@ -774,6 +784,16 @@ class LivePricesTest(unittest.IsolatedAsyncioTestCase):
         message = self._message()
         await self.bot._send_prices(message, "Shallow Grave")
         self.assertIn("Предложений по «Shallow Grave» не нашлось", message.sent[0])
+
+    async def test_rate_limited_site_answers_with_a_retry_hint(self):
+        from topbot.clients.topdeck import TopdeckRateLimited
+
+        self.topdeck.error = TopdeckRateLimited(120)
+        message = self._message()
+        with self.assertLogs("topbot.bot", level="WARNING") as logs:
+            await self.bot._send_prices(message, "Shallow Grave")
+        self.assertEqual(message.sent, ["Цены у продавцов сейчас недоступны — попробуйте позже"])
+        self.assertTrue(any("price request failed" in line for line in logs.output))
 
 
 @unittest.skipUnless(HAS_AIOGRAM, "aiogram is not installed")

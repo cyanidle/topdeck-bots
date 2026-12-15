@@ -15,7 +15,7 @@ from .clients.scryfall import ScryfallClient
 from .clients.topdeck import TopdeckClient
 from .config import Settings
 from .db import Database
-from .poller import AdminAlerter, AuctionPoller
+from .poller import AdminAlerter, AuctionPoller, backoff_delay
 from .prices import PricePoller
 from .scheduler import WindowScheduler
 from .webui import make_session, serve
@@ -134,16 +134,22 @@ async def _alert(logger: logging.Logger, action, *args) -> None:
 
 async def _poll_loop(settings: Settings, poller: AuctionPoller, alerter: AdminAlerter) -> None:
     logger = logging.getLogger("poller")
+    failures = 0
     while True:
         started = time.monotonic()
         try:
             stats = await poller.poll_once()
         except Exception as exc:
+            failures += 1
             logger.exception("auction poll failed")
             await _alert(logger, alerter.on_failure, repr(exc))
+            delay = backoff_delay(failures, exc)
+            logger.warning("auction poll backoff", extra={"failures": failures, "delay_s": delay})
         else:
+            failures = 0
             await _alert(logger, alerter.on_success, stats)
-        await asyncio.sleep(max(0.0, settings.poll_interval_s - (time.monotonic() - started)))
+            delay = max(0.0, settings.poll_interval_s - (time.monotonic() - started))
+        await asyncio.sleep(delay)
 
 
 async def _prices_loop(settings: Settings, poller: PricePoller) -> None:

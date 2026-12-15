@@ -21,7 +21,7 @@ from cardsapi.client import CardsError
 from .broadcast import broadcast, broadcast_text
 from .cards_api import CardsClient, LocalCardsApi
 from .catalog import CardCatalog
-from .clients.topdeck import TopdeckClient, lot_url
+from .clients.topdeck import TopdeckClient, TopdeckErrorPage, TopdeckRateLimited, lot_url
 from .clients.scryfall import ScryfallClient
 from .config import Settings
 from .db import Database
@@ -464,7 +464,7 @@ async def _refresh_cards_on_demand(user_id: int, cards: list[Card]) -> bool:
         raise RuntimeError("topdeck client is not initialised")
     try:
         stats = await refresh_cards(ctx.topdeck, _database(), cards, int(time.time()))
-    except (TimeoutError, OSError, ClientError) as exc:
+    except (TimeoutError, OSError, ClientError, TopdeckErrorPage, TopdeckRateLimited) as exc:
         log.warning("card prices fetch failed", extra={"user_id": user_id, "cards": len(cards),
                                                        "error": repr(exc)})
         return False
@@ -601,7 +601,13 @@ async def _send_prices(message: Message, query: str, user_id: int | None = None)
     db = _database()
     card = db.find_card(query)
     if card is None or card.id is None:
-        offers, truncated = await _live_prices(query, user_id or message.from_user.id)
+        try:
+            offers, truncated = await _live_prices(query, user_id or message.from_user.id)
+        except (TimeoutError, OSError, ClientError, TopdeckErrorPage, TopdeckRateLimited) as exc:
+            log.warning("price request failed", extra={"user_id": user_id or message.from_user.id,
+                                                       "query": query, "error": repr(exc)})
+            await message.answer("Цены у продавцов сейчас недоступны — попробуйте позже")
+            return
         groups = group_offers(offers)
         exact = groups.get(normalize(query))
         if exact is not None:

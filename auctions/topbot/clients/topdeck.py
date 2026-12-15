@@ -30,6 +30,23 @@ class TopdeckErrorPage(RuntimeError):
     """Сайт ответил 200 собственной страницей ошибки вместо данных."""
 
 
+class TopdeckRateLimited(RuntimeError):
+    """Сайт ответил 429: повторять сразу бессмысленно, ждём паузу (Retry-After, если сайт её прислал)."""
+
+    def __init__(self, retry_after: int | None = None):
+        super().__init__("topdeck 429" + (f", retry-after {retry_after}s" if retry_after else ""))
+        self.retry_after = retry_after
+
+
+def retry_after_s(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return None
+
+
 def embedded_records(html: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for match in EMBEDDED_JSON.finditer(html):
@@ -187,11 +204,18 @@ class TopdeckClient:
             try:
                 async with self.session.get(url, headers={"User-Agent": self.user_agent,
                                                           "Accept-Encoding": "gzip"}) as response:
+                    if response.status == 429:
+                        raise TopdeckRateLimited(retry_after_s(response.headers.get("Retry-After")))
                     response.raise_for_status()
                     text = await response.text()
                     status = response.status
                     if ERROR_PAGE.search(text):
                         raise TopdeckErrorPage(f"error page {len(text)} chars")
+            except TopdeckRateLimited as exc:
+                log.warning("topdeck rate limited", extra={
+                    "path": path, "attempt": attempt + 1,
+                    "ms": int((time.perf_counter() - started) * 1000), "retry_after_s": exc.retry_after})
+                raise
             except Exception as exc:
                 last_error = exc
                 log.warning("topdeck fetch failed", extra={

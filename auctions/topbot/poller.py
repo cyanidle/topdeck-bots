@@ -6,13 +6,15 @@ import time
 from aiohttp import ClientError
 
 from . import matching
-from .clients.topdeck import TopdeckErrorPage
+from .clients.topdeck import TopdeckErrorPage, TopdeckRateLimited
 from .composition import CLEAN_VERSION, clean_composition
 from .db import Database
 from .models import PollStats
 
 log = logging.getLogger(__name__)
 
+BACKOFF_STEPS_S = (5, 30, 60, 120, 240, 300)
+BACKOFF_MAX_S = BACKOFF_STEPS_S[-1]
 COMPOSITION_BUDGET = 20
 COMPOSITION_INTERVAL_S = 600
 COMPOSITION_MAX_FAILURES = 3
@@ -24,6 +26,18 @@ FAILURE_ALERT_THRESHOLD = 5
 EMPTY_ALERT_THRESHOLD = 3
 TRUNCATED_ALERT_THRESHOLD = 2
 ADMIN_ALERT_COOLDOWN_S = 3600
+
+
+def backoff_delay(failures: int, error: BaseException | None = None) -> int:
+    """Пауза перед повтором после серии неудачных опросов: 5 с, 30 с, 1 мин, 2 мин, 4 мин, дальше 5 мин.
+    Ошибка «429» несёт свой Retry-After — берём большее из двух, но всё равно не длиннее 5 минут."""
+    if failures <= 0:
+        return 0
+    delay = BACKOFF_STEPS_S[min(failures, len(BACKOFF_STEPS_S)) - 1]
+    retry_after = getattr(error, "retry_after", None)
+    if retry_after:
+        delay = max(delay, min(int(retry_after), BACKOFF_MAX_S))
+    return delay
 
 
 class AuctionPoller:
@@ -146,6 +160,9 @@ class AuctionPoller:
                 continue
             try:
                 detail = await self.client.fetch_lot(lot_id)
+            except TopdeckRateLimited:
+                log.warning("lot composition fetch rate limited, batch stopped", extra={"lot_id": lot_id})
+                break
             except (TimeoutError, OSError, ClientError, TopdeckErrorPage):
                 failures = self.db.note_composition_failure(lot_id)
                 log.warning("lot composition fetch failed", extra={"lot_id": lot_id, "failures": failures},
